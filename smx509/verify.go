@@ -193,7 +193,13 @@ func verifySM2(cert *x509.Certificate, opts VerifyOptions) error {
 // sign/encrypt usage checks (nil defaults to ExtKeyUsageServerAuth, see
 // [VerifyOptions]). A nil error therefore guarantees both certificates carry
 // valid CA signatures and form a properly paired dual-certificate set.
-func VerifyDualCertSignatures(signCert, encCert *x509.Certificate, opts VerifyOptions) error {
+// VerifyDualCertPairing verifies ONLY the pairing constraints of a TLCP dual
+// certificate pair (sign + encrypt): same issuer, same subject, and the
+// TLCP-mandated key-usage bits. It performs no chain/signature verification —
+// callers that manage trust material themselves (e.g. a renewal pre-check that
+// verifies the chain separately, possibly with a cross-algorithm fallback)
+// should use this entry; use [VerifyDualCertSignatures] for the combined check.
+func VerifyDualCertPairing(signCert, encCert *x509.Certificate) error {
 	if signCert == nil || encCert == nil {
 		return errMissingEncryptCert
 	}
@@ -222,6 +228,14 @@ func VerifyDualCertSignatures(signCert, encCert *x509.Certificate, opts VerifyOp
 		encCert.KeyUsage&x509.KeyUsageDataEncipherment == 0 &&
 		encCert.KeyUsage&x509.KeyUsageKeyAgreement == 0 {
 		return fmt.Errorf("%w: encrypt cert missing keyEncipherment, dataEncipherment, or keyAgreement", errInvalidKeyUsage)
+	}
+
+	return nil
+}
+
+func VerifyDualCertSignatures(signCert, encCert *x509.Certificate, opts VerifyOptions) error {
+	if err := VerifyDualCertPairing(signCert, encCert); err != nil {
+		return err
 	}
 
 	// Signature/chain verification per certificate, with per-cert context so a

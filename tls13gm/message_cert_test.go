@@ -7,16 +7,16 @@ import (
 
 func TestCertificate_RoundTrip(t *testing.T) {
 	certDER := bytes.Repeat([]byte{0xCA}, 100) // arbitrary DER; message layer does not parse it
-	orig := &CertificateMsg{
+	orig := &certificateMsg{
 		CertificateRequestContext: nil,
-		CertificateList: []CertificateEntry{
+		CertificateList: []certificateEntry{
 			{
 				Certificate: certDER,
-				Extensions:  []Extension{{Type: ExtensionTypeSignatureAlgorithms, Data: []byte{0x00, 0x02, 0x07, 0x08}}},
+				Extensions:  []extension{{Type: extensionTypeSignatureAlgorithms, Data: []byte{0x00, 0x02, 0x07, 0x08}}},
 			},
 		},
 	}
-	full, err := MarshalHandshakeMessage(orig)
+	full, err := marshalHandshakeMessage(orig)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -27,7 +27,7 @@ func TestCertificate_RoundTrip(t *testing.T) {
 	if msgType != HandshakeTypeCertificate {
 		t.Fatalf("type %d", msgType)
 	}
-	var got CertificateMsg
+	var got certificateMsg
 	if err := got.unmarshalBody(body); err != nil {
 		t.Fatalf("unmarshal: %v", err)
 	}
@@ -43,14 +43,14 @@ func TestCertificate_RoundTrip(t *testing.T) {
 }
 
 func TestCertificate_ChainRoundTrip(t *testing.T) {
-	orig := &CertificateMsg{
+	orig := &certificateMsg{
 		CertificateRequestContext: []byte{0x01},
-		CertificateList: []CertificateEntry{
+		CertificateList: []certificateEntry{
 			{Certificate: bytes.Repeat([]byte{0xAA}, 50)},
 			{Certificate: bytes.Repeat([]byte{0xBB}, 30)},
 		},
 	}
-	full, err := MarshalHandshakeMessage(orig)
+	full, err := marshalHandshakeMessage(orig)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -58,7 +58,7 @@ func TestCertificate_ChainRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var got CertificateMsg
+	var got certificateMsg
 	if err := got.unmarshalBody(body); err != nil {
 		t.Fatalf("unmarshal: %v", err)
 	}
@@ -72,11 +72,11 @@ func TestCertificate_ChainRoundTrip(t *testing.T) {
 
 func TestCertificateVerify_RoundTrip(t *testing.T) {
 	sig := bytes.Repeat([]byte{0x5E}, 71) // DER-encoded SM2 signature, arbitrary here
-	orig := &CertificateVerifyMsg{
+	orig := &certificateVerifyMsg{
 		SignatureScheme: SM2SigSM3,
 		Signature:       sig,
 	}
-	full, err := MarshalHandshakeMessage(orig)
+	full, err := marshalHandshakeMessage(orig)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -87,7 +87,7 @@ func TestCertificateVerify_RoundTrip(t *testing.T) {
 	if msgType != HandshakeTypeCertificateVerify {
 		t.Fatalf("type %d", msgType)
 	}
-	var got CertificateVerifyMsg
+	var got certificateVerifyMsg
 	if err := got.unmarshalBody(body); err != nil {
 		t.Fatalf("unmarshal: %v", err)
 	}
@@ -100,7 +100,7 @@ func TestCertificateVerify_RoundTrip(t *testing.T) {
 }
 
 func TestCertificateVerify_RejectsTrailing(t *testing.T) {
-	full, err := MarshalHandshakeMessage(&CertificateVerifyMsg{SignatureScheme: SM2SigSM3, Signature: []byte{0x01, 0x02}})
+	full, err := marshalHandshakeMessage(&certificateVerifyMsg{SignatureScheme: SM2SigSM3, Signature: []byte{0x01, 0x02}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -109,7 +109,7 @@ func TestCertificateVerify_RejectsTrailing(t *testing.T) {
 		t.Fatal(err)
 	}
 	body = append(body, 0xFF) // trailing byte
-	var got CertificateVerifyMsg
+	var got certificateVerifyMsg
 	if err := got.unmarshalBody(body); err == nil {
 		t.Error("expected error for trailing bytes")
 	}

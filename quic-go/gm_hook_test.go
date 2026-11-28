@@ -37,6 +37,7 @@ func TestGMCryptoSetupServerHook_Disabled(t *testing.T) {
 		&wire.TransportParameters{},
 		utils.DefaultLogger,
 		protocol.Version1,
+		nil,
 	)
 	require.False(t, ok)
 	require.Nil(t, cs)
@@ -50,6 +51,7 @@ func TestGMCryptoSetupClientHook_Disabled(t *testing.T) {
 		&wire.TransportParameters{},
 		utils.DefaultLogger,
 		protocol.Version1,
+		nil,
 	)
 	require.False(t, ok)
 	require.Nil(t, cs)
@@ -66,6 +68,7 @@ func TestGMCryptoSetupServerHook_MissingConfigError(t *testing.T) {
 		&wire.TransportParameters{},
 		utils.DefaultLogger,
 		protocol.Version1,
+		nil,
 	)
 	require.True(t, ok)
 	require.Nil(t, cs)
@@ -81,6 +84,7 @@ func TestGMCryptoSetupServerHook_NilGMHandshakeConfigError(t *testing.T) {
 		&wire.TransportParameters{},
 		utils.DefaultLogger,
 		protocol.Version1,
+		nil,
 	)
 	require.True(t, ok)
 	require.Nil(t, cs)
@@ -94,6 +98,7 @@ func TestGMCryptoSetupClientHook_MissingConfigError(t *testing.T) {
 		&wire.TransportParameters{},
 		utils.DefaultLogger,
 		protocol.Version1,
+		nil,
 	)
 	require.True(t, ok)
 	require.Nil(t, cs)
@@ -108,6 +113,7 @@ func TestGMCryptoSetupClientHook_NilGMHandshakeConfigError(t *testing.T) {
 		&wire.TransportParameters{},
 		utils.DefaultLogger,
 		protocol.Version1,
+		nil,
 	)
 	require.True(t, ok)
 	require.Nil(t, cs)
@@ -127,6 +133,7 @@ func TestGMCryptoSetupHooks_NonV1VersionRejected(t *testing.T) {
 			&wire.TransportParameters{},
 			utils.DefaultLogger,
 			v,
+			nil,
 		)
 		require.True(t, ok)
 		require.Nil(t, cs)
@@ -139,6 +146,7 @@ func TestGMCryptoSetupHooks_NonV1VersionRejected(t *testing.T) {
 			&wire.TransportParameters{},
 			utils.DefaultLogger,
 			v,
+			nil,
 		)
 		require.True(t, ok)
 		require.Nil(t, cs)

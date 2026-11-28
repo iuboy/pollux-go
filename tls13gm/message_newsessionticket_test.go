@@ -8,14 +8,14 @@ import (
 )
 
 func TestNewSessionTicket_RoundTrip(t *testing.T) {
-	orig := &NewSessionTicketMsg{
+	orig := &newSessionTicketMsg{
 		TicketLifetime: 7200,
 		TicketAgeAdd:   0x12345678,
 		TicketNonce:    []byte{0x01, 0x02, 0x03, 0x04},
 		Ticket:         bytes.Repeat([]byte{0xAB}, sm3.Size), // 32-byte resumption PSK
-		Extensions:     []Extension{{Type: ExtensionTypeEarlyData, Data: []byte{0}}},
+		Extensions:     []extension{{Type: extensionTypeEarlyData, Data: []byte{0}}},
 	}
-	full, err := MarshalHandshakeMessage(orig)
+	full, err := marshalHandshakeMessage(orig)
 	if err != nil {
 		t.Fatalf("marshal: %v", err)
 	}
@@ -26,7 +26,7 @@ func TestNewSessionTicket_RoundTrip(t *testing.T) {
 	if mt != HandshakeTypeNewSessionTicket {
 		t.Fatalf("message type %d, want %d", mt, HandshakeTypeNewSessionTicket)
 	}
-	var got NewSessionTicketMsg
+	var got newSessionTicketMsg
 	if err := got.unmarshalBody(body); err != nil {
 		t.Fatalf("unmarshal: %v", err)
 	}
@@ -42,13 +42,13 @@ func TestNewSessionTicket_RoundTrip(t *testing.T) {
 	if !bytes.Equal(got.Ticket, orig.Ticket) {
 		t.Fatalf("Ticket %x, want %x", got.Ticket, orig.Ticket)
 	}
-	if len(got.Extensions) != 1 || got.Extensions[0].Type != ExtensionTypeEarlyData {
+	if len(got.Extensions) != 1 || got.Extensions[0].Type != extensionTypeEarlyData {
 		t.Fatalf("Extensions mismatch: %+v", got.Extensions)
 	}
 }
 
 func TestNewSessionTicket_RejectsEmptyTicket(t *testing.T) {
-	if _, err := (&NewSessionTicketMsg{Ticket: nil}).marshalBody(); err == nil {
+	if _, err := (&newSessionTicketMsg{Ticket: nil}).marshalBody(); err == nil {
 		t.Fatal("marshal accepted an empty ticket")
 	}
 }

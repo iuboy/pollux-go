@@ -5,28 +5,28 @@ import (
 	"fmt"
 )
 
-// NewSessionTicketMsg is the TLS 1.3 NewSessionTicket handshake message
+// newSessionTicketMsg is the TLS 1.3 NewSessionTicket handshake message
 // (RFC 8446 §4.6.1), sent by the server post-handshake under the 1-RTT keys to
 // give the client a resumption PSK.
 //
 // In tls13gm the Ticket field is an OPAQUE STATELESS TICKET (RFC 8446 model):
-// the server encrypts the PSK (derived via DeriveResumptionPSK from the
+// the server encrypts the PSK (derived via deriveResumptionPSK from the
 // resumption master secret and TicketNonce) under its session-ticket key
 // (see EncryptSessionTicket / NewSessionTicket). The client never uses the
 // identity bytes as a key — it derives the same PSK locally from its
 // resumption master secret and the TicketNonce, and sends the ticket back as
 // the pre_shared_key identity when resuming.
-type NewSessionTicketMsg struct {
+type newSessionTicketMsg struct {
 	TicketLifetime uint32 // seconds; the PSK is valid for at most this long
 	TicketAgeAdd   uint32 // added to the ticket age to obfuscate it
 	TicketNonce    []byte // one-time value, unique per ticket; PSK derivation input
 	Ticket         []byte // the resumption PSK (identity for the pre_shared_key extension)
-	Extensions     []Extension
+	Extensions     []extension
 }
 
-func (*NewSessionTicketMsg) msgType() uint8 { return HandshakeTypeNewSessionTicket }
+func (*newSessionTicketMsg) msgType() uint8 { return HandshakeTypeNewSessionTicket }
 
-func (m *NewSessionTicketMsg) marshalBody() ([]byte, error) {
+func (m *newSessionTicketMsg) marshalBody() ([]byte, error) {
 	if len(m.TicketNonce) > 0xFF {
 		return nil, fmt.Errorf("tls13gm: NewSessionTicket ticket_nonce length %d exceeds 255", len(m.TicketNonce))
 	}
@@ -53,7 +53,7 @@ func (m *NewSessionTicketMsg) marshalBody() ([]byte, error) {
 	return out, nil
 }
 
-func (m *NewSessionTicketMsg) unmarshalBody(b []byte) error {
+func (m *newSessionTicketMsg) unmarshalBody(b []byte) error {
 	p := 0
 	if len(b) < p+8 {
 		return errors.New("tls13gm: NewSessionTicket truncated before nonce")
@@ -95,24 +95,4 @@ func (m *NewSessionTicketMsg) unmarshalBody(b []byte) error {
 		return fmt.Errorf("tls13gm: NewSessionTicket has %d trailing bytes", len(b)-p)
 	}
 	return nil
-}
-
-// ParseNewSessionTicketBody parses a NewSessionTicket handshake message body
-// (the bytes after the 4-byte handshake header) and returns the opaque Ticket
-// identity (the Ticket field, carried verbatim) together with the
-// ticket_age_add.
-//
-// Note: the returned ticket is the OPAQUE identity to send back in a future
-// pre_shared_key extension — it is NOT the raw PSK. The server encrypts the PSK
-// into the ticket via EncryptSessionTicket; the client recovers the PSK itself
-// from the resumption master secret and the ticket nonce via
-// DeriveResumptionPSK (RFC 8446 §4.6.1). A client uses the returned identity
-// to feed ClientConfig.ResumptionIdentity and the age to compute
-// ResumptionObfuscatedTicketAge for a subsequent 0-RTT attempt.
-func ParseNewSessionTicketBody(b []byte) (identity []byte, ticketAgeAdd uint32, err error) {
-	m := &NewSessionTicketMsg{}
-	if err := m.unmarshalBody(b); err != nil {
-		return nil, 0, err
-	}
-	return m.Ticket, m.TicketAgeAdd, nil
 }

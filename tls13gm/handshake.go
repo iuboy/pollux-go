@@ -8,6 +8,8 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"net"
+	"strings"
 	"time"
 
 	"github.com/iuboy/pollux-go/internal/memsecure"
@@ -24,7 +26,8 @@ type HandshakeSecrets struct {
 	// Initial level: derived from the DCID via DeriveQUICInitialSecrets.
 	ClientInitialKeys, ServerInitialKeys *QUICPacketKeys
 	// 0-RTT level: derived from the early secret (client early traffic). Only
-	// set in PSK mode; the client sends, the server opens.
+	// set in PSK mode with early data offered or accepted; the client sends,
+	// the server opens.
 	ClientEarlyKeys *QUICPacketKeys
 	// Handshake level: derived from the handshake secret (c/s hs traffic).
 	ClientHandshakeKeys, ServerHandshakeKeys *QUICPacketKeys
@@ -40,16 +43,23 @@ type HandshakeSecrets struct {
 	// TLS 1.3 record-layer interop harness) can derive record keys for the
 	// Handshake flight. Not zeroed by Zero() (same ownership rule).
 	ClientHandshakeTrafficSecret, ServerHandshakeTrafficSecret []byte
+	// ClientEarlyTrafficSecret is the raw 0-RTT traffic secret
+	// (client_early_traffic_secret), set alongside ClientEarlyKeys for the
+	// same consumer: a TLS record layer derives its 0-RTT record keys from it.
+	// Unlike the other raw secrets it has no later use once the early-data
+	// phase is over, so DiscardEarlyKeys zeroes it. Not zeroed by Zero().
+	ClientEarlyTrafficSecret []byte
 }
 
 // Zero securely zeroes every key set in the secret bundle. Call it once the
 // connection that owns these keys has closed. Nil fields are skipped.
 //
-// Scope: Zero zeroes the packet-protection key sets (Initial/Handshake/1-RTT)
-// but NOT the raw traffic secrets (Client/ServerApplicationTrafficSecret,
-// Client/ServerHandshakeTrafficSecret) — those are owned by the transport for
-// key rotation. To also clear the traffic secrets (e.g. after a connection is
-// fully torn down and no further key update is possible), call ZeroAll instead.
+// Scope: Zero zeroes the packet-protection key sets (Initial/0-RTT/Handshake/
+// 1-RTT) but NOT the raw traffic secrets (Client/ServerApplicationTrafficSecret,
+// Client/ServerHandshakeTrafficSecret, ClientEarlyTrafficSecret) — those are
+// owned by the transport for key rotation. To also clear the traffic secrets
+// (e.g. after a connection is fully torn down and no further key update is
+// possible), call ZeroAll instead.
 func (h *HandshakeSecrets) Zero() {
 	if h == nil {
 		return
@@ -67,7 +77,8 @@ func (h *HandshakeSecrets) Zero() {
 }
 
 // ZeroAll zeroes the packet-protection key sets AND the raw traffic secrets
-// (Client/ServerApplicationTrafficSecret, Client/ServerHandshakeTrafficSecret).
+// (Client/ServerApplicationTrafficSecret, Client/ServerHandshakeTrafficSecret,
+// ClientEarlyTrafficSecret).
 //
 // Use this instead of Zero when the owning connection is fully closed and will
 // never initiate another key update — for example, after a QUIC connection has
@@ -85,11 +96,23 @@ func (h *HandshakeSecrets) ZeroAll() {
 	for _, s := range [][]byte{
 		h.ClientApplicationTrafficSecret, h.ServerApplicationTrafficSecret,
 		h.ClientHandshakeTrafficSecret, h.ServerHandshakeTrafficSecret,
+		h.ClientEarlyTrafficSecret,
 	} {
 		if len(s) > 0 {
 			memsecure.ZeroBytes(s)
 		}
 	}
+}
+
+// discardEarly drops the 0-RTT level: zeroes the early packet keys and the
+// early traffic secret. Both have no use once the early-data phase is over.
+func (h *HandshakeSecrets) discardEarly() {
+	if h.ClientEarlyKeys != nil {
+		h.ClientEarlyKeys.Zero()
+		h.ClientEarlyKeys = nil
+	}
+	memsecure.ZeroBytes(h.ClientEarlyTrafficSecret)
+	h.ClientEarlyTrafficSecret = nil
 }
 
 // equalConstantTime reports whether a and b are equal in constant time.
@@ -152,7 +175,7 @@ type ClientHandshaker struct {
 	// handshaker。
 	dcid       []byte
 	ephemeral  *sm2.PrivateKey // ECDHE key for this handshake
-	transcript *Transcript
+	transcript *transcript
 
 	// Peer certificate verification. When insecureSkipVerify is false the server
 	// leaf (taken from the Certificate message) is verified against rootPool and
@@ -203,6 +226,7 @@ type ClientHandshaker struct {
 	resumptionPSK      []byte
 	resumptionIdentity []byte
 	resumptionObfAge   uint32
+	resumptionPSKMode  ResumptionPSKMode
 	offerEarlyData     bool
 	// pskMode is set in HandleServerHello when the server selected our PSK. It
 	// makes the handshake skip Certificate/CertificateVerify (server omits them
@@ -223,6 +247,14 @@ type ClientHandshaker struct {
 	// the full transcript (CH..client Finished) per RFC 8446 §4.6.1 — deriving
 	// it over an incomplete transcript yields a PSK the server will not accept.
 	clientFinishedSent bool
+	// clientEOESent guards SendEndOfEarlyData against double submission: a
+	// second EndOfEarlyData would corrupt the transcript and with it the
+	// Finished verify_data.
+	clientEOESent bool
+	// clientFinishedMsg is the client's Finished message, kept so that a
+	// repeated ClientFinished returns the same bytes instead of computing a
+	// second one over a transcript that already contains the first.
+	clientFinishedMsg []byte
 }
 
 // PeerTransportParams returns the raw QUIC transport parameters received from
@@ -234,8 +266,14 @@ func (c *ClientHandshaker) PeerTransportParams() []byte { return c.peerTransport
 //
 // Security model: the server leaf is taken from the peer's Certificate message
 // (not pre-supplied) and verified against Roots with ServerName before its
-// public key is trusted for CertificateVerify. This is fail-closed — when
-// InsecureSkipVerify is false, Roots MUST be non-empty or the handshake aborts.
+// public key is trusted for CertificateVerify. Every certificate of the chain
+// must be signed with SM2-with-SM3 (sm2sigsm3), the only signature algorithm
+// RFC 8998 defines for the chain — a chain carrying any other algorithm is
+// rejected. This is fail-closed — when InsecureSkipVerify is false, Roots MUST
+// be non-nil or the constructor rejects the configuration.
+// VerifyPeerCertificate is additive (as in crypto/tls) and never stands in for
+// Roots; certificate pinning is expressed the crypto/tls way,
+// InsecureSkipVerify plus a fail-closed VerifyPeerCertificate.
 type ClientConfig struct {
 	// DCID seeds the QUIC Initial packet-protection keys (RFC 9001 §5.2). Required.
 	// The handshaker takes a private copy at construction, so the caller may
@@ -243,29 +281,36 @@ type ClientConfig struct {
 	DCID []byte
 
 	// ServerName is the DNS name matched against the server leaf's SAN/CN
-	// during PKI verification. Leave empty only when pinning via
-	// VerifyPeerCertificate.
+	// during PKI verification. It is also sent as the server_name extension
+	// (RFC 6066) unless it is empty or an IP literal, and a session resumed
+	// with a ticket must present the same name it was issued for. Leave empty
+	// only when pinning via VerifyPeerCertificate.
 	ServerName string
 
 	// Roots is the trusted root certificate pool for chain verification.
-	// Required unless InsecureSkipVerify or VerifyPeerCertificate is set.
+	// Required unless InsecureSkipVerify is set. A nil Roots together with
+	// VerifyPeerCertificate (and InsecureSkipVerify false) is rejected at
+	// construction: the callback is additive and cannot replace a trust
+	// anchor.
 	Roots *smx509.CertPool
 
 	// Intermediates is an optional pool of non-root intermediary certificates
 	// used to build the chain when they are not sent in the Certificate message.
 	Intermediates *smx509.CertPool
 
-	// InsecureSkipVerify disables PKI verification. Intended for self-signed
-	// test fixtures ONLY. Never enable in production code.
+	// InsecureSkipVerify disables chain and hostname verification. On its own
+	// it accepts ANY certificate — keep it to self-signed test fixtures. To
+	// pin certificates, set it together with VerifyPeerCertificate and make
+	// the whole trust decision in the callback; this is exactly how crypto/tls
+	// expresses pinning.
 	InsecureSkipVerify bool
 
 	// VerifyPeerCertificate, if set, is invoked with the raw DER certificate
-	// chain from the Certificate message. When Roots is also nil (and
-	// InsecureSkipVerify is false) this is PINNING MODE: default chain
-	// verification is skipped entirely and the callback is solely responsible
-	// for the trust decision (it MUST fail closed on an unrecognized chain).
-	// When Roots is non-nil, the callback runs in addition to default
-	// verification. Use it for certificate pinning.
+	// chain from the Certificate message. It is ADDITIVE: when Roots is set it
+	// runs only after chain verification succeeded and can only reject
+	// further (use it to add checks on top of PKI, or to pin). When
+	// InsecureSkipVerify is set it is the only trust decision, so it MUST fail
+	// closed on a chain it does not recognize.
 	VerifyPeerCertificate func(rawCerts [][]byte) error
 
 	// NextProtos is the ALPN protocol list offered in the ClientHello
@@ -285,7 +330,7 @@ type ClientConfig struct {
 	TransportParameters []byte
 
 	// ResumptionPSK is the resumption PSK (derived by this client from the
-	// resumption master secret via DeriveResumptionPSK, NOT the opaque ticket
+	// resumption master secret via deriveResumptionPSK, NOT the opaque ticket
 	// bytes). The client uses it to key the pre_shared_key binder and the 0-RTT
 	// early secret. Pair with ResumptionIdentity and ResumptionObfuscatedTicketAge.
 	// When nil, a full (certificate) handshake is performed. The handshaker
@@ -317,6 +362,11 @@ type ClientConfig struct {
 	// When false, PSK resumption proceeds without 0-RTT (no early_data
 	// extension). Servers that don't support 0-RTT will still accept the PSK.
 	EarlyData bool
+
+	// ResumptionPSKMode selects the label used to turn a NewSessionTicket into
+	// the resumption PSK. It must match the issuing server's mode. The zero
+	// value keeps the Tongsuo-compatible label (see ResumptionPSKMode).
+	ResumptionPSKMode ResumptionPSKMode
 }
 
 // NewClientHandshaker prepares a client handshaker from an explicit, fail-closed
@@ -325,7 +375,13 @@ func NewClientHandshakerWithConfig(cfg ClientConfig) (*ClientHandshaker, error) 
 	if len(cfg.DCID) == 0 {
 		return nil, errors.New("tls13gm: dcid is required to seed Initial keys")
 	}
-	if !cfg.InsecureSkipVerify && cfg.VerifyPeerCertificate == nil && cfg.Roots == nil {
+	if !cfg.InsecureSkipVerify && cfg.Roots == nil {
+		if cfg.VerifyPeerCertificate != nil {
+			// crypto/tls semantics: the callback is additive, never a trust
+			// anchor. Staying silent here would turn "set a callback, expect it
+			// to run on top of PKI" into "skip PKI entirely".
+			return nil, errors.New("tls13gm: VerifyPeerCertificate is additive and cannot replace Roots; for certificate pinning set InsecureSkipVerify and make the trust decision in the callback")
+		}
 		return nil, errors.New("tls13gm: ClientConfig.Roots is required (use InsecureSkipVerify only for testing)")
 	}
 	// With Roots configured, HandleCertificate verifies the chain under
@@ -335,7 +391,7 @@ func NewClientHandshakerWithConfig(cfg ClientConfig) (*ClientHandshaker, error) 
 	if !cfg.InsecureSkipVerify && cfg.Roots != nil && cfg.ServerName == "" {
 		return nil, errors.New("tls13gm: ClientConfig.ServerName is required when Roots is set (an empty ServerName silently skips hostname verification)")
 	}
-	priv, err := GenerateCurveSM2KeyPair()
+	priv, err := generateCurveSM2KeyPair()
 	if err != nil {
 		return nil, fmt.Errorf("tls13gm: generate ECDHE keypair: %w", err)
 	}
@@ -365,7 +421,7 @@ func NewClientHandshakerWithConfig(cfg ClientConfig) (*ClientHandshaker, error) 
 	return &ClientHandshaker{
 		dcid:               append([]byte(nil), cfg.DCID...),
 		ephemeral:          priv,
-		transcript:         NewTranscript(),
+		transcript:         newTranscript(),
 		insecureSkipVerify: cfg.InsecureSkipVerify,
 		rootPool:           cfg.Roots,
 		intermediates:      cfg.Intermediates,
@@ -381,6 +437,7 @@ func NewClientHandshakerWithConfig(cfg ClientConfig) (*ClientHandshaker, error) 
 		resumptionObfAge:     cfg.ResumptionObfuscatedTicketAge,
 		offerEarlyData:       cfg.EarlyData,
 		nextProtos:           append([]string(nil), cfg.NextProtos...),
+		resumptionPSKMode:    cfg.ResumptionPSKMode,
 	}, nil
 }
 
@@ -410,7 +467,7 @@ func (c *ClientHandshaker) ClientHello() ([]byte, error) {
 	// the ClientHello transcript) so the transport can send 0-RTT data before
 	// the server responds.
 	if c.resumptionPSK != nil && c.offerEarlyData {
-		c.secrets.ClientEarlyKeys, err = DeriveEarlyTrafficKeys(c.resumptionPSK, c.transcript.Sum())
+		c.secrets.ClientEarlyKeys, c.secrets.ClientEarlyTrafficSecret, err = deriveEarlyTrafficKeys(c.resumptionPSK, c.transcript.Sum())
 		if err != nil {
 			// The transcript already contains ClientHello; a retry would
 			// corrupt it. Mark the handshaker terminally failed.
@@ -434,19 +491,30 @@ func (c *ClientHandshaker) buildClientHello(cookie []byte) ([]byte, error) {
 	if !ok {
 		return nil, errors.New("tls13gm: unexpected ECDHE public key type")
 	}
-	ch := &ClientHelloMsg{
-		LegacyVersion: uint16(VersionTLS12),
+	ch := &clientHelloMsg{
+		LegacyVersion: uint16(versionTLS12),
 		Random:        random,
 		CipherSuites:  []uint16{TLS_SM4_GCM_SM3},
-		Extensions: []Extension{
-			{Type: ExtensionTypeSupportedVersions, Data: []byte{0x02, 0x03, 0x04}},
-			{Type: ExtensionTypeSignatureAlgorithms, Data: []byte{0x00, 0x02, byte(SM2SigSM3 >> 8), byte(SM2SigSM3 & 0xff)}},
-			{Type: ExtensionTypeSupportedGroups, Data: []byte{0x00, 0x02, byte(CurveSM2 >> 8), byte(CurveSM2 & 0xff)}},
-			{Type: ExtensionTypeKeyShare, Data: marshalClientKeyShare(CurveSM2, sm2.MarshalUncompressed(pub))},
+		Extensions: []extension{
+			{Type: extensionTypeSupportedVersions, Data: []byte{0x02, 0x03, 0x04}},
+			{Type: extensionTypeSignatureAlgorithms, Data: []byte{0x00, 0x02, byte(SM2SigSM3 >> 8), byte(SM2SigSM3 & 0xff)}},
+			{Type: extensionTypeSupportedGroups, Data: []byte{0x00, 0x02, byte(curveSM2 >> 8), byte(curveSM2 & 0xff)}},
+			{Type: extensionTypeKeyShare, Data: marshalClientKeyShare(curveSM2, sm2.MarshalUncompressed(pub))},
 			// Advertise psk_key_exchange_modes in CH1 so the server issues a
 			// resumption ticket usable with psk_dhe_ke (RFC 8446 §4.2.9).
-			{Type: ExtensionTypePSKKeyExchangeModes, Data: marshalPSKKeyExchangeModesExtension([]uint8{PSKKeyExchangeModeDHEKE})},
+			{Type: extensionTypePSKKeyExchangeModes, Data: marshalPSKKeyExchangeModesExtension([]uint8{pskKeyExchangeModeDHEKE})},
 		},
+	}
+	// server_name (RFC 6066 §3): sent for a DNS name, never for an IP literal
+	// (crypto/tls behaviour). Besides letting the server pick the right
+	// certificate it is one half of the resumption binding — a later resumption
+	// ClientHello must carry the same name for the server to select the PSK.
+	if c.serverName != "" && net.ParseIP(c.serverName) == nil {
+		sni, err := marshalServerNameExtension(c.serverName)
+		if err != nil {
+			return nil, fmt.Errorf("tls13gm: ClientHello server_name: %w", err)
+		}
+		ch.Extensions = append(ch.Extensions, extension{Type: extensionTypeServerName, Data: sni})
 	}
 	// ALPN (RFC 7301 / RFC 9001 §8.1 — mandatory for QUIC): offer the
 	// configured protocol list when non-empty. The server must select exactly
@@ -457,17 +525,17 @@ func (c *ClientHandshaker) buildClientHello(cookie []byte) ([]byte, error) {
 		if err != nil {
 			return nil, err
 		}
-		ch.Extensions = append(ch.Extensions, Extension{Type: ExtensionTypeALPN, Data: alpnExt})
+		ch.Extensions = append(ch.Extensions, extension{Type: extensionTypeALPN, Data: alpnExt})
 	}
 	if cookie != nil {
 		cookieExt, err := marshalCookieExtension(cookie)
 		if err != nil {
 			return nil, err
 		}
-		ch.Extensions = append(ch.Extensions, Extension{Type: ExtensionTypeCookie, Data: cookieExt})
+		ch.Extensions = append(ch.Extensions, extension{Type: extensionTypeCookie, Data: cookieExt})
 	}
 	if c.localTransportParams != nil {
-		ch.Extensions = append(ch.Extensions, Extension{Type: ExtensionTypeQUICTransportParams, Data: c.localTransportParams})
+		ch.Extensions = append(ch.Extensions, extension{Type: extensionTypeQUICTransportParams, Data: c.localTransportParams})
 	}
 	if c.resumptionPSK != nil {
 		// PSK resumption: append psk_key_exchange_modes + pre_shared_key (which
@@ -475,20 +543,20 @@ func (c *ClientHandshaker) buildClientHello(cookie []byte) ([]byte, error) {
 		// ClientHello (empty binders list).
 		return c.appendPreSharedKey(ch)
 	}
-	return MarshalHandshakeMessage(ch)
+	return marshalHandshakeMessage(ch)
 }
 
 // appendPreSharedKey adds psk_key_exchange_modes (psk_dhe_ke) and the
 // pre_shared_key extension to a ClientHello and returns the marshalled full
 // message. The binder is computed over the truncated form (binders list empty)
 // per RFC 8446 §4.2.11; pre_shared_key must be the last extension.
-func (c *ClientHandshaker) appendPreSharedKey(ch *ClientHelloMsg) ([]byte, error) {
-	identities := []PskIdentity{{Identity: c.resumptionIdentity, ObfuscatedTicketAge: c.resumptionObfAge}}
+func (c *ClientHandshaker) appendPreSharedKey(ch *clientHelloMsg) ([]byte, error) {
+	identities := []pskIdentity{{Identity: c.resumptionIdentity, ObfuscatedTicketAge: c.resumptionObfAge}}
 	// psk_key_exchange_modes is already in ch.Extensions (added in
 	// buildClientHello for every CH). Only append early_data (if offering
 	// 0-RTT) here; pre_shared_key is appended after the binder is computed.
 	if c.offerEarlyData {
-		ch.Extensions = append(ch.Extensions, Extension{Type: ExtensionTypeEarlyData})
+		ch.Extensions = append(ch.Extensions, extension{Type: extensionTypeEarlyData})
 	}
 	// RFC 8446 §4.2.11: the binder is computed over the ClientHello truncated
 	// just before the binders field — identities included, binders excluded,
@@ -516,8 +584,8 @@ func (c *ClientHandshaker) appendPreSharedKey(ch *ClientHelloMsg) ([]byte, error
 	if err != nil {
 		return nil, err
 	}
-	ch.Extensions = append(ch.Extensions, Extension{Type: ExtensionTypePreSharedKey, Data: fullExt})
-	return MarshalHandshakeMessage(ch)
+	ch.Extensions = append(ch.Extensions, extension{Type: extensionTypePreSharedKey, Data: fullExt})
+	return marshalHandshakeMessage(ch)
 }
 
 // HandleServerFlight processes the complete server flight (ServerHello,
@@ -560,7 +628,7 @@ func (c *ClientHandshaker) HandleServerHello(serverHello []byte) error {
 	if shType != HandshakeTypeServerHello {
 		return fmt.Errorf("tls13gm: expected ServerHello, got type %d", shType)
 	}
-	var sh ServerHelloMsg
+	var sh serverHelloMsg
 	if err := sh.unmarshalBody(shBody); err != nil {
 		return fmt.Errorf("tls13gm: ServerHello: %w", err)
 	}
@@ -588,11 +656,11 @@ func (c *ClientHandshaker) HandleServerHello(serverHello []byte) error {
 	// RFC 8446 §4.1.3: a real (non-HRR) ServerHello MUST carry supported_versions
 	// == 0x0304. Checked after the HRR sentinel check so a HelloRetryRequest
 	// (sentinel random) is routed to its own path without requiring the extension.
-	sv := findExtension(sh.Extensions, ExtensionTypeSupportedVersions)
-	if len(sv) != 2 || uint16(sv[0])<<8|uint16(sv[1]) != uint16(VersionTLS13) {
+	sv := findExtension(sh.Extensions, extensionTypeSupportedVersions)
+	if len(sv) != 2 || uint16(sv[0])<<8|uint16(sv[1]) != uint16(versionTLS13) {
 		return errors.New("tls13gm: ServerHello did not negotiate TLS 1.3")
 	}
-	if pskSel := findExtension(sh.Extensions, ExtensionTypePreSharedKey); pskSel != nil {
+	if pskSel := findExtension(sh.Extensions, extensionTypePreSharedKey); pskSel != nil {
 		// Server selected PSK (psk_dhe_ke). This is only legitimate if the
 		// client actually offered a PSK in its ClientHello (resumptionPSK !=
 		// nil). A server that selects a PSK the client never offered is a
@@ -616,11 +684,11 @@ func (c *ClientHandshaker) HandleServerHello(serverHello []byte) error {
 		}
 		c.pskMode = true
 	}
-	ks := findExtension(sh.Extensions, ExtensionTypeKeyShare)
+	ks := findExtension(sh.Extensions, extensionTypeKeyShare)
 	if ks == nil {
 		return errors.New("tls13gm: ServerHello missing key_share extension")
 	}
-	serverKeyBytes, err := parseServerKeyShare(ks, CurveSM2)
+	serverKeyBytes, err := parseServerKeyShare(ks, curveSM2)
 	if err != nil {
 		return fmt.Errorf("tls13gm: ServerHello key_share: %w", err)
 	}
@@ -628,7 +696,7 @@ func (c *ClientHandshaker) HandleServerHello(serverHello []byte) error {
 	if err != nil {
 		return fmt.Errorf("tls13gm: decode server key share: %w", err)
 	}
-	sharedSecret, err := CurveSM2ECDHE(c.ephemeral, serverPub)
+	sharedSecret, err := curveSM2ECDHE(c.ephemeral, serverPub)
 	if err != nil {
 		return fmt.Errorf("tls13gm: ECDHE: %w", err)
 	}
@@ -645,22 +713,22 @@ func (c *ClientHandshaker) HandleServerHello(serverHello []byte) error {
 	if !c.pskMode {
 		earlyPSK = nil
 	}
-	earlySecret, err := DeriveEarlySecret(earlyPSK)
+	earlySecret, err := deriveEarlySecret(earlyPSK)
 	if err != nil {
 		c.phase = clientFailed // key schedule inputs are unusable; fail terminally
 		return fmt.Errorf("tls13gm: derive early secret: %w", err)
 	}
 	defer memsecure.ZeroBytes(earlySecret)
-	c.handshakeSecret, err = DeriveHandshakeSecret(earlySecret, sharedSecret)
+	c.handshakeSecret, err = deriveHandshakeSecret(earlySecret, sharedSecret)
 	if err != nil {
 		c.phase = clientFailed // transcript already includes SH; retries would double-add
 		return err
 	}
-	if c.clientHSTraffic, err = DeriveSecret(c.handshakeSecret, LabelClientHSTraffic, c.transcript.Sum()); err != nil {
+	if c.clientHSTraffic, err = deriveSecret(c.handshakeSecret, labelClientHSTraffic, c.transcript.Sum()); err != nil {
 		c.phase = clientFailed
 		return err
 	}
-	if c.serverHSTraffic, err = DeriveSecret(c.handshakeSecret, LabelServerHSTraffic, c.transcript.Sum()); err != nil {
+	if c.serverHSTraffic, err = deriveSecret(c.handshakeSecret, labelServerHSTraffic, c.transcript.Sum()); err != nil {
 		c.phase = clientFailed
 		return err
 	}
@@ -705,14 +773,19 @@ func (c *ClientHandshaker) HandleHelloRetryRequest(hrr []byte) ([]byte, error) {
 		// RFC 8446 §4.1.4 (a server MUST NOT send HRR twice).
 		return nil, errors.New("tls13gm: received a second HelloRetryRequest (RFC 8446 §4.1.4 forbids two HRRs), or HandleHelloRetryRequest before ClientHello")
 	}
-	hrrType, hrrBody, _, err := ReadHandshakeMessage(hrr)
+	hrrType, hrrBody, hrrLen, err := ReadHandshakeMessage(hrr)
 	if err != nil {
 		return nil, fmt.Errorf("tls13gm: read HelloRetryRequest: %w", err)
 	}
 	if hrrType != HandshakeTypeServerHello {
 		return nil, fmt.Errorf("tls13gm: expected HelloRetryRequest (ServerHello), got type %d", hrrType)
 	}
-	var hrrMsg ServerHelloMsg
+	if hrrLen != len(hrr) {
+		// Only the message itself belongs in the transcript; trailing bytes
+		// would be hashed as if the server had sent them.
+		return nil, fmt.Errorf("tls13gm: HelloRetryRequest has %d trailing bytes", len(hrr)-hrrLen)
+	}
+	var hrrMsg serverHelloMsg
 	if err := hrrMsg.unmarshalBody(hrrBody); err != nil {
 		return nil, fmt.Errorf("tls13gm: HelloRetryRequest: %w", err)
 	}
@@ -725,11 +798,24 @@ func (c *ClientHandshaker) HandleHelloRetryRequest(hrr []byte) ([]byte, error) {
 		return nil, errors.New("tls13gm: HelloRetryRequest echoed a non-empty legacy_session_id but the client sent none (RFC 8446 §4.1.3)")
 	}
 	var cookie []byte
-	if cookieData := findExtension(hrrMsg.Extensions, ExtensionTypeCookie); cookieData != nil {
+	if cookieData := findExtension(hrrMsg.Extensions, extensionTypeCookie); cookieData != nil {
 		cookie, err = parseCookieExtension(cookieData)
 		if err != nil {
 			return nil, fmt.Errorf("tls13gm: HelloRetryRequest cookie: %w", err)
 		}
+	}
+	// RFC 8446 §4.1.4: an HRR's key_share names the group the server wants in
+	// ClientHello2, and MUST be one the client offered — curveSM2 is the only
+	// group this client offers, so any other is an illegal_parameter. An HRR
+	// carrying neither a key_share nor a cookie asks for nothing
+	// (missing_extension). Neither was checked: the client re-sent its
+	// existing key share whatever the server had asked for.
+	if ks := findExtension(hrrMsg.Extensions, extensionTypeKeyShare); ks != nil {
+		if len(ks) != 2 || binary.BigEndian.Uint16(ks) != curveSM2 {
+			return nil, fmt.Errorf("tls13gm: HelloRetryRequest asked for key share group %#x, which the client did not offer (RFC 8446 §4.1.4)", ks)
+		}
+	} else if cookie == nil {
+		return nil, errors.New("tls13gm: HelloRetryRequest carries neither key_share nor cookie (RFC 8446 §4.1.4)")
 	}
 	// RFC 8446 §4.4.1: transcript becomes message_hash(CH1) || HRR.
 	// hrr 已经成功解出完整 ServerHello 消息,长度守卫在此不可达;防御性
@@ -770,11 +856,11 @@ func (c *ClientHandshaker) HandleEncryptedExtensions(encryptedExt []byte) error 
 	if eeType != HandshakeTypeEncryptedExtensions {
 		return fmt.Errorf("tls13gm: expected EncryptedExtensions, got type %d", eeType)
 	}
-	var ee EncryptedExtensionsMsg
+	var ee encryptedExtensionsMsg
 	if err := ee.unmarshalBody(eeBody); err != nil {
 		return fmt.Errorf("tls13gm: EncryptedExtensions: %w", err)
 	}
-	if tp := findExtension(ee.Extensions, ExtensionTypeQUICTransportParams); tp != nil {
+	if tp := findExtension(ee.Extensions, extensionTypeQUICTransportParams); tp != nil {
 		c.peerTransportParams = tp
 	}
 	// ALPN (RFC 7301 / RFC 9001 §8.1): a client that offered a protocol list
@@ -782,7 +868,7 @@ func (c *ClientHandshaker) HandleEncryptedExtensions(encryptedExt []byte) error 
 	// (no ALPN in EE, a multi-element list, or a protocol we never offered)
 	// fails the handshake.
 	if len(c.nextProtos) > 0 {
-		alpn := findExtension(ee.Extensions, ExtensionTypeALPN)
+		alpn := findExtension(ee.Extensions, extensionTypeALPN)
 		if alpn == nil {
 			return errors.New("tls13gm: server did not negotiate an ALPN protocol (RFC 9001 §8.1 requires ALPN for QUIC)")
 		}
@@ -811,7 +897,7 @@ func (c *ClientHandshaker) HandleEncryptedExtensions(encryptedExt []byte) error 
 	// malicious server flip ConnectionState().Used0RTT (visibility lie), and
 	// RFC 8446 §4.2.10 permits the EE early_data extension only on PSK
 	// handshakes — gate on both.
-	if c.offerEarlyData && c.pskMode && hasExtension(ee.Extensions, ExtensionTypeEarlyData) {
+	if c.offerEarlyData && c.pskMode && hasExtension(ee.Extensions, extensionTypeEarlyData) {
 		c.earlyDataAccepted = true
 	}
 	c.transcript.AddMessage(eeType, eeBody)
@@ -833,30 +919,47 @@ func (c *ClientHandshaker) HandleCertificate(certificate []byte) error {
 	if c.phase != clientAfterEncryptedExtensions {
 		return fmt.Errorf("tls13gm: HandleCertificate called out of order (phase %d)", c.phase)
 	}
-	_, certBody, _, err := ReadHandshakeMessage(certificate)
+	certType, certBody, _, err := ReadHandshakeMessage(certificate)
 	if err != nil {
 		return fmt.Errorf("tls13gm: read Certificate: %w", err)
 	}
-	var certMsg CertificateMsg
+	// The step-wise handlers each own one message type; every other one checks
+	// it. Without the check a message of any type carrying a certificate body
+	// was accepted and recorded as a Certificate.
+	if certType != HandshakeTypeCertificate {
+		return fmt.Errorf("tls13gm: expected Certificate, got type %d", certType)
+	}
+	var certMsg certificateMsg
 	if err := certMsg.unmarshalBody(certBody); err != nil {
 		return fmt.Errorf("tls13gm: Certificate: %w", err)
 	}
 	if len(certMsg.CertificateList) == 0 {
 		return errors.New("tls13gm: server sent an empty Certificate chain")
 	}
-	leaf, err := smx509.ParseCertificate(certMsg.CertificateList[0].Certificate)
-	if err != nil {
-		return fmt.Errorf("tls13gm: parse server leaf certificate: %w", err)
+	// Parse the whole chain once. Every certificate must be signed with
+	// SM2-with-SM3: the client offered exactly one signature algorithm
+	// (sm2sigsm3), and RFC 8446 §4.4.2.2 requires chain signatures to be among
+	// the offered algorithms. gmsm's SM2-curve check stops a non-SM2 leaf at
+	// CertificateVerify anyway, but only with a misleading "signature
+	// verification failed" — and a chain mixing in other algorithms (an
+	// RSA-signed intermediate above an SM2 leaf) would verify without notice.
+	chain := make([]*x509.Certificate, len(certMsg.CertificateList))
+	for i, entry := range certMsg.CertificateList {
+		cert, err := smx509.ParseCertificate(entry.Certificate)
+		if err != nil {
+			return fmt.Errorf("tls13gm: parse certificate[%d]: %w", i, err)
+		}
+		if !smx509.IsSM2WithSM3Signed(cert) {
+			return fmt.Errorf("tls13gm: certificate[%d] is signed with %s, but only SM2-with-SM3 (sm2sigsm3) was offered", i, cert.SignatureAlgorithm)
+		}
+		chain[i] = cert
 	}
-	// PKI verification: chain to a trusted root, hostname match, validity,
-	// SM2 signature. Fail-closed unless the caller opted out explicitly.
-	//
-	// Pinning mode (rootPool == nil with verifyPeerCert set): default chain
-	// verification is SKIPPED — a nil root pool can never validate an SM2 PKI
-	// chain, so running it turned the documented pinning configuration into a
-	// guaranteed failure whose only workaround was InsecureSkipVerify. The
-	// callback alone is the fail-closed trust decision in this mode.
-	if !c.insecureSkipVerify && !(c.rootPool == nil && c.verifyPeerCert != nil) {
+	leaf := chain[0]
+	if !c.insecureSkipVerify {
+		// PKI verification: chain to a trusted root, hostname match, validity,
+		// SM2 signature. Fail-closed. Roots is non-nil here (the constructor
+		// rejects nil Roots unless InsecureSkipVerify is set); VerifyPeerCertificate
+		// never substitutes for it — it runs after this block.
 		opts := smx509.VerifyOptions{DNSName: c.serverName}
 		if c.rootPool != nil {
 			opts.Roots = c.rootPool
@@ -873,10 +976,8 @@ func (c *ClientHandshaker) HandleCertificate(certificate []byte) error {
 					pool.AddCert(inter)
 				}
 			}
-			for _, entry := range certMsg.CertificateList[1:] {
-				if inter, err := smx509.ParseCertificate(entry.Certificate); err == nil {
-					pool.AddCert(inter)
-				}
+			for _, inter := range chain[1:] {
+				pool.AddCert(inter)
 			}
 			opts.Intermediates = pool
 		}
@@ -912,7 +1013,7 @@ func (c *ClientHandshaker) HandleCertificateVerify(certVerify []byte) error {
 	if cvType != HandshakeTypeCertificateVerify {
 		return fmt.Errorf("tls13gm: expected CertificateVerify, got type %d", cvType)
 	}
-	var cv CertificateVerifyMsg
+	var cv certificateVerifyMsg
 	if err := cv.unmarshalBody(cvBody); err != nil {
 		return fmt.Errorf("tls13gm: CertificateVerify: %w", err)
 	}
@@ -923,7 +1024,7 @@ func (c *ClientHandshaker) HandleCertificateVerify(certVerify []byte) error {
 	if !ok {
 		return errors.New("tls13gm: server cert public key is not ECDSA")
 	}
-	if !VerifyCertificateVerify(serverPubCert, ServerCertificateVerifyContext, c.transcript.Sum(), cv.Signature) {
+	if !verifyCertificateVerify(serverPubCert, serverCertificateVerifyContext, c.transcript.Sum(), cv.Signature) {
 		return errors.New("tls13gm: CertificateVerify signature verification failed")
 	}
 	c.transcript.AddMessage(cvType, cvBody)
@@ -946,16 +1047,16 @@ func (c *ClientHandshaker) HandleServerFinished(finished []byte) error {
 	if finType != HandshakeTypeFinished {
 		return fmt.Errorf("tls13gm: expected Finished, got type %d", finType)
 	}
-	var fin FinishedMsg
+	var fin finishedMsg
 	if err := fin.unmarshalBody(finBody); err != nil {
 		return fmt.Errorf("tls13gm: Finished: %w", err)
 	}
-	serverFinishedKey, err := DeriveFinishedKey(c.serverHSTraffic)
+	serverFinishedKey, err := deriveFinishedKey(c.serverHSTraffic)
 	if err != nil {
 		return err
 	}
 	defer memsecure.ZeroBytes(serverFinishedKey)
-	expected, err := ComputeFinishedVerifyData(serverFinishedKey, c.transcript.Sum())
+	expected, err := computeFinishedVerifyData(serverFinishedKey, c.transcript.Sum())
 	if err != nil {
 		return err
 	}
@@ -966,17 +1067,17 @@ func (c *ClientHandshaker) HandleServerFinished(finished []byte) error {
 	c.transcript.AddMessage(finType, finBody)
 
 	// Application keys (transcript = CH..server Finished)
-	c.masterSecret, err = DeriveMasterSecret(c.handshakeSecret)
+	c.masterSecret, err = deriveMasterSecret(c.handshakeSecret)
 	if err != nil {
 		c.phase = clientFailed // transcript mutated; retries would double-add
 		return err
 	}
-	cAP, err := DeriveSecret(c.masterSecret, LabelClientAPTraffic, c.transcript.Sum())
+	cAP, err := deriveSecret(c.masterSecret, labelClientAPTraffic, c.transcript.Sum())
 	if err != nil {
 		c.phase = clientFailed
 		return err
 	}
-	sAP, err := DeriveSecret(c.masterSecret, LabelServerAPTraffic, c.transcript.Sum())
+	sAP, err := deriveSecret(c.masterSecret, labelServerAPTraffic, c.transcript.Sum())
 	if err != nil {
 		c.phase = clientFailed
 		return err
@@ -995,6 +1096,36 @@ func (c *ClientHandshaker) HandleServerFinished(finished []byte) error {
 	return nil
 }
 
+// SendEndOfEarlyData returns the EndOfEarlyData message (RFC 8446 §4.2.10) for
+// a TLS record layer to send under the early traffic keys, and records it in
+// the transcript. Call it after HandleServerFinished (or HandleServerFlight)
+// and before ClientFinished, and send it ahead of the client's Finished: the
+// client's verify_data covers the message, the server's does not, so that is
+// the only position at which both Finished checks pass (RFC 8446 §4.4.4).
+// Recorded any earlier it breaks the server's Finished check; any later it
+// lands after the client's Finished and silently changes the resumption master
+// secret, so the next resumption fails its binder. Both are refused.
+//
+// QUIC transports never carry EndOfEarlyData — RFC 9001 §8.3 ends the 0-RTT
+// phase implicitly — and must not call this.
+func (c *ClientHandshaker) SendEndOfEarlyData() ([]byte, error) {
+	if !c.offerEarlyData || !c.earlyDataAccepted {
+		return nil, errors.New("tls13gm: SendEndOfEarlyData requires an accepted early_data offer")
+	}
+	// Position: between the server's Finished and the client's. After
+	// ClientFinished the phase is unchanged, so clientFinishedSent marks that
+	// boundary.
+	if c.phase != clientAfterServerFinished || c.clientFinishedSent {
+		return nil, fmt.Errorf("tls13gm: SendEndOfEarlyData called out of order (phase %d); it belongs between HandleServerFinished and ClientFinished", c.phase)
+	}
+	if c.clientEOESent {
+		return nil, errors.New("tls13gm: EndOfEarlyData already sent")
+	}
+	c.transcript.AddMessage(HandshakeTypeEndOfEarlyData, nil)
+	c.clientEOESent = true
+	return []byte{HandshakeTypeEndOfEarlyData, 0x00, 0x00, 0x00}, nil
+}
+
 // ClientFinished produces the client's Finished message (verify_data over the
 // transcript CH..server Finished, keyed by the client handshake traffic secret)
 // and records it. HandleServerFlight must have completed.
@@ -1002,23 +1133,33 @@ func (c *ClientHandshaker) ClientFinished() ([]byte, error) {
 	if c.phase != clientAfterServerFinished {
 		return nil, errors.New("tls13gm: HandleServerFinished must complete before ClientFinished")
 	}
-	finishedKey, err := DeriveFinishedKey(c.clientHSTraffic)
+	// RFC 8446 §4.4.4: exactly one Finished per handshake. Computing a second
+	// one would hash a transcript that already contains the first and yield a
+	// different message — and add that to the transcript too, so the
+	// resumption master secret would no longer match the server's and the
+	// next resumption would fail its binder. A repeat call gets the same
+	// message back (a copy, so the cached one cannot be altered).
+	if c.clientFinishedSent {
+		return append([]byte(nil), c.clientFinishedMsg...), nil
+	}
+	finishedKey, err := deriveFinishedKey(c.clientHSTraffic)
 	if err != nil {
 		return nil, err
 	}
 	defer memsecure.ZeroBytes(finishedKey)
-	verifyData, err := ComputeFinishedVerifyData(finishedKey, c.transcript.Sum())
+	verifyData, err := computeFinishedVerifyData(finishedKey, c.transcript.Sum())
 	if err != nil {
 		return nil, err
 	}
 	defer memsecure.ZeroBytes(verifyData) // full 里的消息副本已由 Marshal 复制
-	full, err := MarshalHandshakeMessage(&FinishedMsg{VerifyData: verifyData})
+	full, err := marshalHandshakeMessage(&finishedMsg{VerifyData: verifyData})
 	if err != nil {
 		return nil, err
 	}
 	c.transcript.AddMessage(HandshakeTypeFinished, full[4:])
 	c.clientFinishedSent = true
-	return full, nil
+	c.clientFinishedMsg = full
+	return append([]byte(nil), full...), nil
 }
 
 // HandleNewSessionTicket processes a post-handshake NewSessionTicket received
@@ -1037,7 +1178,7 @@ func (c *ClientHandshaker) HandleNewSessionTicket(nstBody []byte) (identity, psk
 	if !c.clientFinishedSent {
 		return nil, nil, 0, errors.New("tls13gm: HandleNewSessionTicket before ClientFinished (transcript incomplete; resumption master secret requires CH..client Finished per RFC 8446 §4.6.1)")
 	}
-	msg := &NewSessionTicketMsg{}
+	msg := &newSessionTicketMsg{}
 	if err := msg.unmarshalBody(nstBody); err != nil {
 		return nil, nil, 0, fmt.Errorf("tls13gm: NewSessionTicket: %w", err)
 	}
@@ -1046,7 +1187,7 @@ func (c *ClientHandshaker) HandleNewSessionTicket(nstBody []byte) (identity, psk
 	if msg.TicketLifetime > maxSessionTicketLifetime {
 		return nil, nil, 0, fmt.Errorf("tls13gm: NewSessionTicket lifetime %d exceeds RFC 8446 §4.6.1 maximum %d", msg.TicketLifetime, maxSessionTicketLifetime)
 	}
-	rms, err := DeriveResumptionMasterSecret(c.masterSecret, c.transcript.Sum())
+	rms, err := deriveResumptionMasterSecret(c.masterSecret, c.transcript.Sum())
 	if err != nil {
 		return nil, nil, 0, fmt.Errorf("tls13gm: resumption master secret: %w", err)
 	}
@@ -1056,7 +1197,7 @@ func (c *ClientHandshaker) HandleNewSessionTicket(nstBody []byte) (identity, psk
 		memsecure.ZeroBytes(c.resumptionMasterSecret)
 	}
 	c.resumptionMasterSecret = rms
-	psk, err = DeriveResumptionPSK(rms, msg.TicketNonce)
+	psk, err = deriveResumptionPSKWithMode(rms, msg.TicketNonce, c.resumptionPSKMode)
 	if err != nil {
 		return nil, nil, 0, fmt.Errorf("tls13gm: resumption PSK: %w", err)
 	}
@@ -1070,7 +1211,7 @@ type ServerHandshaker struct {
 	clientPub  *ecdsa.PublicKey  // peer curveSM2 public key (from ClientHello)
 	serverCert *x509.Certificate // certificate to present
 	serverKey  *sm2.PrivateKey   // cert private key, signs CertificateVerify
-	transcript *Transcript
+	transcript *transcript
 
 	// derived secrets
 	handshakeSecret []byte
@@ -1085,7 +1226,7 @@ type ServerHandshaker struct {
 	peerTransportParams []byte
 
 	// resumptionMasterSecret is derived after the client Finished (transcript
-	// CH..client Finished) and seeds NewSessionTicket via DeriveResumptionPSK.
+	// CH..client Finished) and seeds NewSessionTicket via deriveResumptionPSK.
 	// Empty until HandleClientFinished.
 	resumptionMasterSecret []byte
 
@@ -1093,6 +1234,14 @@ type ServerHandshaker struct {
 	// pre_shared_key binder validates (PSK recovered by decrypting the ticket
 	// identity with the TEK); ServerFlight derives the early secret from it.
 	resumptionSelectedPSK []byte
+	// resumptionSelectedIndex is the position (in the client's pre_shared_key
+	// identities list) of the identity verifyPSKBinder selected; ServerFlight
+	// echoes it back as the selected_identity.
+	resumptionSelectedIndex uint16
+	// clientLegacySessionID is the ClientHello's legacy_session_id, copied at
+	// HandleClientHello; ServerFlight echoes it verbatim (RFC 8446 §4.1.3).
+	// Empty for a client not using middlebox-compatibility mode.
+	clientLegacySessionID []byte
 
 	// resumptionRealAge is the real ticket age reconstructed in verifyPSKBinder
 	// from the client obfuscated_ticket_age minus the ticket_age_add encoded in
@@ -1104,17 +1253,27 @@ type ServerHandshaker struct {
 	// ticketKeys returns the current TEK list (newest first) for stateless
 	// session-ticket encrypt/decrypt. Mirrors ServerConfig.SessionTicketKeys.
 	ticketKeys func() [][]byte
+	// resumptionPSKMode echoes ServerConfig.ResumptionPSKMode.
+	resumptionPSKMode ResumptionPSKMode
 	// allowEarlyData echoes ServerConfig.AllowEarlyData; clientOfferedEarlyData
 	// is set in HandleClientHello when the ClientHello carries early_data.
 	allowEarlyData         bool
 	clientOfferedEarlyData bool
 	acceptedEarlyData      bool // set when the server echoes early_data in EE
-	earlyDataAcceptor      func([]byte, time.Duration) bool
+	// earlyDataAcceptor is ServerConfig.EarlyDataAcceptor: (psk, appData,
+	// realAge) → accept. appData is the ticket's application data, so the
+	// transport can validate what the 0-RTT would run under (saved QUIC
+	// transport parameters) before spending replay-detection state on it.
+	earlyDataAcceptor func(psk, appData []byte, realAge time.Duration) bool
 	// nextProtos is the ALPN support list copied from ServerConfig;
 	// negotiatedProto is the protocol selected from the client's offer (empty
 	// until a ClientHello carrying ALPN selected one).
 	nextProtos      []string
 	negotiatedProto string
+	// serverName is the host_name from the ClientHello's server_name extension
+	// (a single trailing dot removed), empty when the client sent none. With
+	// negotiatedProto it forms the binding of tickets issued for this session.
+	serverName string
 
 	// resumptionAppData is the opaque application-data blob recovered from a
 	// resuming client's ticket (nil for a full handshake or a ticket issued
@@ -1123,13 +1282,11 @@ type ServerHandshaker struct {
 	resumptionAppData []byte
 }
 
-// DiscardEarlyKeys clears the 0-RTT keys (called by the transport once the
-// handshake is confirmed, or when the server rejects 0-RTT).
+// DiscardEarlyKeys clears the 0-RTT keys and the early traffic secret (called
+// by the transport once the handshake is confirmed, or when the server rejects
+// 0-RTT).
 func (s *ServerHandshaker) DiscardEarlyKeys() {
-	if s.secrets.ClientEarlyKeys != nil {
-		s.secrets.ClientEarlyKeys.Zero()
-		s.secrets.ClientEarlyKeys = nil
-	}
+	s.secrets.discardEarly()
 }
 
 // PeerTransportParams returns the raw QUIC transport parameters received from
@@ -1139,6 +1296,11 @@ func (s *ServerHandshaker) PeerTransportParams() []byte { return s.peerTransport
 // NegotiatedProtocol returns the ALPN protocol selected from the client's
 // offer (empty when the client offered no ALPN, or before HandleClientHello).
 func (s *ServerHandshaker) NegotiatedProtocol() string { return s.negotiatedProto }
+
+// ServerName returns the host_name carried by the ClientHello's server_name
+// extension (a single trailing dot removed), or "" when the client sent none
+// or before HandleClientHello.
+func (s *ServerHandshaker) ServerName() string { return s.serverName }
 
 // ResumptionAppData returns the opaque application data embedded in the
 // resuming client's ticket (nil unless the current handshake resumed from a
@@ -1197,9 +1359,19 @@ type ServerConfig struct {
 	// the 0-RTT, false to reject (replay suspected). It is REQUIRED to accept
 	// 0-RTT: when nil, 0-RTT is always rejected even if AllowEarlyData is true.
 	// The psk argument is the recovered resumption PSK (decrypted from the
-	// client's ticket identity); the acceptor typically consults an
-	// AntiReplayCache.
-	EarlyDataAcceptor func(psk []byte, realAge time.Duration) bool
+	// client's ticket identity) and appData the opaque data embedded in the
+	// ticket (for a QUIC server: the transport parameters it advertised when
+	// the ticket was issued). The acceptor typically checks that appData still
+	// admits 0-RTT FIRST and consults an AntiReplayCache second, so that an
+	// attempt which fails the parameter check does not consume the ticket's
+	// single use in the replay cache.
+	EarlyDataAcceptor func(psk, appData []byte, realAge time.Duration) bool
+
+	// ResumptionPSKMode selects the label used to derive the PSK of the
+	// tickets the server issues. Resuming clients must be configured with the
+	// same mode. The zero value keeps the Tongsuo-compatible label (see
+	// ResumptionPSKMode).
+	ResumptionPSKMode ResumptionPSKMode
 }
 
 // NewServerHandshakerWithConfig prepares a server handshaker from an explicit
@@ -1211,7 +1383,7 @@ func NewServerHandshakerWithConfig(cfg ServerConfig) (*ServerHandshaker, error) 
 	if cfg.Certificate == nil || cfg.PrivateKey == nil {
 		return nil, errors.New("tls13gm: server certificate and key are required")
 	}
-	priv, err := GenerateCurveSM2KeyPair()
+	priv, err := generateCurveSM2KeyPair()
 	if err != nil {
 		return nil, fmt.Errorf("tls13gm: generate ECDHE keypair: %w", err)
 	}
@@ -1234,13 +1406,14 @@ func NewServerHandshakerWithConfig(cfg ServerConfig) (*ServerHandshaker, error) 
 		ephemeral:            priv,
 		serverCert:           cfg.Certificate,
 		serverKey:            cfg.PrivateKey,
-		transcript:           NewTranscript(),
+		transcript:           newTranscript(),
 		secrets:              HandshakeSecrets{ClientInitialKeys: cInit, ServerInitialKeys: sInit},
 		localTransportParams: append([]byte(nil), cfg.TransportParameters...),
 		ticketKeys:           cfg.SessionTicketKeys,
 		allowEarlyData:       cfg.AllowEarlyData,
 		earlyDataAcceptor:    cfg.EarlyDataAcceptor,
 		nextProtos:           append([]string(nil), cfg.NextProtos...),
+		resumptionPSKMode:    cfg.ResumptionPSKMode,
 	}, nil
 }
 
@@ -1250,10 +1423,22 @@ func (s *ServerHandshaker) Secrets() HandshakeSecrets { return s.secrets }
 // HandleClientHello records the ClientHello, extracts the client's curveSM2 key
 // share, and stores the shared secret. The handshake secret and Handshake-level
 // keys are derived in ServerFlight once the ServerHello is also in the transcript.
-func (s *ServerHandshaker) HandleClientHello(ch []byte) error {
+//
+// Terminal on failure once the ClientHello is in the transcript: an error
+// returned after that point (an unusable pre_shared_key offer, a failed
+// binder) leaves the handshaker in serverFailed, and no further step runs.
+// Before, the phase stayed at serverAfterClientHello and a caller that went on
+// calling ServerFlight got a server flight for a handshake that had failed —
+// on a binder failure, for a connection that may be under attack.
+func (s *ServerHandshaker) HandleClientHello(ch []byte) (err error) {
 	if s.phase != serverPhaseNone {
 		return fmt.Errorf("tls13gm: HandleClientHello called out of order (phase %d)", s.phase)
 	}
+	defer func() {
+		if err != nil && s.phase != serverPhaseNone {
+			s.phase = serverFailed
+		}
+	}()
 	mt, body, _, err := ReadHandshakeMessage(ch)
 	if err != nil {
 		return fmt.Errorf("tls13gm: read ClientHello: %w", err)
@@ -1261,7 +1446,7 @@ func (s *ServerHandshaker) HandleClientHello(ch []byte) error {
 	if mt != HandshakeTypeClientHello {
 		return fmt.Errorf("tls13gm: expected ClientHello, got type %d", mt)
 	}
-	var chMsg ClientHelloMsg
+	var chMsg clientHelloMsg
 	if err := chMsg.unmarshalBody(body); err != nil {
 		return fmt.Errorf("tls13gm: ClientHello: %w", err)
 	}
@@ -1271,19 +1456,19 @@ func (s *ServerHandshaker) HandleClientHello(ch []byte) error {
 	if !containsCipherSuite(chMsg.CipherSuites, TLS_SM4_GCM_SM3) {
 		return errors.New("tls13gm: ClientHello does not offer TLS_SM4_GCM_SM3")
 	}
-	if sv := findExtension(chMsg.Extensions, ExtensionTypeSupportedVersions); sv == nil ||
-		!containsUint16List(sv, 1, uint16(VersionTLS13)) {
+	if sv := findExtension(chMsg.Extensions, extensionTypeSupportedVersions); sv == nil ||
+		!containsUint16List(sv, 1, uint16(versionTLS13)) {
 		return errors.New("tls13gm: ClientHello does not advertise TLS 1.3")
 	}
-	if sa := findExtension(chMsg.Extensions, ExtensionTypeSignatureAlgorithms); sa == nil ||
+	if sa := findExtension(chMsg.Extensions, extensionTypeSignatureAlgorithms); sa == nil ||
 		!containsUint16List(sa, 2, SM2SigSM3) {
 		return errors.New("tls13gm: ClientHello does not offer SM2SigSM3")
 	}
-	if sg := findExtension(chMsg.Extensions, ExtensionTypeSupportedGroups); sg == nil ||
-		!containsUint16List(sg, 2, CurveSM2) {
+	if sg := findExtension(chMsg.Extensions, extensionTypeSupportedGroups); sg == nil ||
+		!containsUint16List(sg, 2, curveSM2) {
 		return errors.New("tls13gm: ClientHello does not offer curveSM2")
 	}
-	ks := findExtension(chMsg.Extensions, ExtensionTypeKeyShare)
+	ks := findExtension(chMsg.Extensions, extensionTypeKeyShare)
 	if ks == nil {
 		return errors.New("tls13gm: ClientHello missing key_share extension")
 	}
@@ -1294,7 +1479,7 @@ func (s *ServerHandshaker) HandleClientHello(ch []byte) error {
 	// negotiates nothing here; the client-side EE gate fails that combination
 	// when the client was configured to offer protocols.
 	if len(s.nextProtos) > 0 {
-		if alpn := findExtension(chMsg.Extensions, ExtensionTypeALPN); alpn != nil {
+		if alpn := findExtension(chMsg.Extensions, extensionTypeALPN); alpn != nil {
 			clientProtos, err := parseALPNExtension(alpn)
 			if err != nil {
 				return fmt.Errorf("tls13gm: ClientHello ALPN: %w", err)
@@ -1315,7 +1500,16 @@ func (s *ServerHandshaker) HandleClientHello(ch []byte) error {
 			s.negotiatedProto = selected
 		}
 	}
-	clientKeyBytes, err := parseClientKeyShare(ks, CurveSM2)
+	// server_name (RFC 6066 §3): recorded as one half of the ticket binding.
+	// A single trailing dot is ignored, as in crypto/tls.
+	if sni := findExtension(chMsg.Extensions, extensionTypeServerName); sni != nil {
+		name, err := parseServerNameExtension(sni)
+		if err != nil {
+			return fmt.Errorf("tls13gm: ClientHello server_name: %w", err)
+		}
+		s.serverName = strings.TrimSuffix(name, ".")
+	}
+	clientKeyBytes, err := parseClientKeyShare(ks, curveSM2)
 	if err != nil {
 		return fmt.Errorf("tls13gm: ClientHello key_share: %w", err)
 	}
@@ -1325,19 +1519,31 @@ func (s *ServerHandshaker) HandleClientHello(ch []byte) error {
 	}
 	s.transcript.AddMessage(mt, body)
 	s.clientPub = clientPub
-	if tp := findExtension(chMsg.Extensions, ExtensionTypeQUICTransportParams); tp != nil {
+	// RFC 8446 §4.1.3: a server offered a non-empty legacy_session_id (the
+	// middlebox-compatibility mode every standard client uses) MUST echo it in
+	// its ServerHello; crypto/tls aborts with "server did not echo the legacy
+	// session id" otherwise. The echo was always empty.
+	s.clientLegacySessionID = append([]byte(nil), chMsg.LegacySessionID...)
+	if tp := findExtension(chMsg.Extensions, extensionTypeQUICTransportParams); tp != nil {
 		s.peerTransportParams = tp
 	}
 	s.phase = serverAfterClientHello
 	// PSK resumption (RFC 8446 §4.2.11): if the client offered pre_shared_key,
 	// validate the binder against a known PSK. On success the selected PSK is
 	// recorded for ServerFlight to derive the early secret from.
-	if pskExt := findExtension(chMsg.Extensions, ExtensionTypePreSharedKey); pskExt != nil {
+	if pskExt := findExtension(chMsg.Extensions, extensionTypePreSharedKey); pskExt != nil {
+		// RFC 8446 §4.2.11: pre_shared_key MUST be the last ClientHello
+		// extension, and the server MUST check — the binder is computed over
+		// the ClientHello truncated right before the binders, which is only
+		// well-defined when nothing follows them.
+		if last := chMsg.Extensions[len(chMsg.Extensions)-1]; last.Type != extensionTypePreSharedKey {
+			return errors.New("tls13gm: pre_shared_key is not the last ClientHello extension")
+		}
 		// RFC 8446 §4.2.9: the server MUST NOT select a key exchange mode the
 		// client did not offer. pollux servers only do psk_dhe_ke; if the client
 		// did not offer it (or omitted psk_key_exchange_modes), ignore the PSK
 		// offer and fall back to a full handshake.
-		if !offersPSKDHEKE(findExtension(chMsg.Extensions, ExtensionTypePSKKeyExchangeModes)) {
+		if !offersPSKDHEKE(findExtension(chMsg.Extensions, extensionTypePSKKeyExchangeModes)) {
 			return nil
 		}
 		if err := s.verifyPSKBinder(&chMsg, pskExt); err != nil {
@@ -1346,7 +1552,7 @@ func (s *ServerHandshaker) HandleClientHello(ch []byte) error {
 		// 0-RTT: derive the early traffic keys (over the ClientHello transcript)
 		// so the server can decrypt any 0-RTT data the client sends. Whether the
 		// server actually accepts the 0-RTT is a transport-layer policy decision.
-		if hasExtension(chMsg.Extensions, ExtensionTypeEarlyData) {
+		if hasExtension(chMsg.Extensions, extensionTypeEarlyData) {
 			s.clientOfferedEarlyData = true
 			// Only derive 0-RTT keys when the server is willing to accept early
 			// data; otherwise the client's 0-RTT is rejected (no early_data in EE).
@@ -1360,14 +1566,14 @@ func (s *ServerHandshaker) HandleClientHello(ch []byte) error {
 			// DECLINES an undecryptable ticket by returning nil (leaving
 			// resumptionSelectedPSK nil) and falling through to a full
 			// handshake. Deriving early keys in that state would feed the
-			// zero-IKM fallback (DeriveEarlySecret), making the 0-RTT keys a
+			// zero-IKM fallback (deriveEarlySecret), making the 0-RTT keys a
 			// function of public data only (zero PSK + the attacker's own
 			// ClientHello transcript) — anyone could forge "0-RTT" that the
 			// server decrypts and delivers. Gate on a non-nil PSK.
 			if s.resumptionSelectedPSK != nil &&
 				s.allowEarlyData && s.earlyDataAcceptor != nil &&
-				s.earlyDataAcceptor(s.resumptionSelectedPSK, s.resumptionRealAge) {
-				s.secrets.ClientEarlyKeys, err = DeriveEarlyTrafficKeys(s.resumptionSelectedPSK, s.transcript.Sum())
+				s.earlyDataAcceptor(s.resumptionSelectedPSK, s.resumptionAppData, s.resumptionRealAge) {
+				s.secrets.ClientEarlyKeys, s.secrets.ClientEarlyTrafficSecret, err = deriveEarlyTrafficKeys(s.resumptionSelectedPSK, s.transcript.Sum())
 				if err != nil {
 					return fmt.Errorf("tls13gm: derive 0-RTT keys: %w", err)
 				}
@@ -1377,91 +1583,131 @@ func (s *ServerHandshaker) HandleClientHello(ch []byte) error {
 	return nil
 }
 
-// verifyPSKBinder validates the client's pre_shared_key binder: it recovers the
-// resumption PSK by decrypting the offered identity (the opaque stateless
-// ticket) with the configured TEKs, reconstructs the truncated ClientHello
-// (binders list empty), recomputes the binder, and compares in constant time.
-// On success s.resumptionSelectedPSK is set so ServerFlight can derive the
-// early secret from the PSK instead of zeros.
-func (s *ServerHandshaker) verifyPSKBinder(chMsg *ClientHelloMsg, pskExt []byte) error {
+// maxPSKIdentities caps how many pre_shared_key identities a ClientHello may
+// offer before the server declines the offer instead of trying each one.
+const maxPSKIdentities = 16
+
+// verifyPSKBinder validates the client's pre_shared_key binder. The identities
+// are tried in turn (a client may offer several, e.g. one per outstanding
+// ticket): each identity is an opaque stateless ticket decrypted with the
+// configured TEKs; the first identity that decrypts, passes the resumption
+// binding (server_name/ALPN) and whose binder verifies is selected, and
+// s.resumptionSelectedPSK is set so ServerFlight can derive the early secret
+// from the PSK instead of zeros.
+//
+// A nil error means either "PSK selected" (s.resumptionSelectedPSK != nil) or
+// "declined": the server then goes on with a full handshake. RFC 8446 §4.2.11:
+// "Any unknown PSKs (e.g., ones not in the PSK database or encrypted with an
+// unknown key) SHOULD simply be ignored. If no acceptable PSKs are found, the
+// server SHOULD perform a non-PSK handshake if possible." Only a binder that
+// fails to validate for an identity the server could decrypt (a known PSK)
+// aborts — that combination is a forged or corrupted offer, not an unknown
+// identity.
+func (s *ServerHandshaker) verifyPSKBinder(chMsg *clientHelloMsg, pskExt []byte) error {
+	// Nothing to resume with: the server has no ticket keys, so no identity can
+	// decrypt. Aborting here meant a server without ticket keys refused every
+	// resuming client for good, full handshake included.
 	if s.ticketKeys == nil {
-		return errors.New("tls13gm: client offered PSK but server has no session-ticket key configured")
+		return nil
 	}
 	identities, binders, err := parsePreSharedKeyExtension(pskExt)
 	if err != nil {
 		return fmt.Errorf("tls13gm: parse pre_shared_key: %w", err)
 	}
-	if len(identities) != 1 || len(binders) != 1 {
-		return errors.New("tls13gm: pre_shared_key must offer exactly one identity and binder")
+	// One binder per identity is part of the extension's structure; anything
+	// else is a malformed ClientHello, not an offer the server cannot use.
+	if len(identities) != len(binders) {
+		return fmt.Errorf("tls13gm: pre_shared_key offers %d identities and %d binders", len(identities), len(binders))
 	}
-	// Recover the PSK from the opaque ticket identity (stateless RFC 8446 model).
-	// This is what makes a pollux-go server interoperable with any RFC 8446
-	// client and vice-versa: the identity is a self-contained encrypted ticket,
-	// not the bare PSK.
-	// NOTE: the slices returned by ticketKeys are CALLER-OWNED — the API does
-	// not guarantee fresh copies (a caller may return a shared static list),
-	// so they must not be zeroed here. Providers that hand out copies (e.g.
-	// quicgm's rotator) own their scrubbing.
-	psk, ageAdd, appData, err := DecryptSessionTicketWithData(s.ticketKeys(), identities[0].Identity)
-	if err != nil {
-		// Unknown/expired/rotated-out ticket: DECLINE the PSK and continue
-		// with a full handshake. RFC 8446 §4.2.11: "the server MUST NOT
-		// terminate the handshake" over an unusable PSK identity — aborting
-		// here meant a server that rotated its TEKs could never again accept
-		// a resuming client, even for a full handshake. Only a binder
-		// mismatch after a successful decrypt (below) is a protocol failure.
-		// Expired tickets (validity window inside the ticket plaintext elapsed,
-		// 第四轮审计 P3) land on this same decline path: errTicketExpired wraps
-		// errTicketUndecryptable, so errors.Is(err, errTicketUndecryptable)
-		// stays true for decline-site matching.
-		//
-		//nolint:nilerr // deliberate: error means "decline", not "abort"
+	// An oversized offer is declined whole rather than worked through: every
+	// identity costs one ticket AEAD decryption per configured key, so a
+	// ClientHello full of tiny identities (1257 of them) measures ~2 ms with
+	// two keys — about twenty times a ClientHello without a PSK. Real clients
+	// offer a handful of identities at most.
+	if len(identities) > maxPSKIdentities {
 		return nil
 	}
-	// The opaque application data the issuing server embedded in the ticket
-	// (for QUIC: its transport parameters at issuance). Surfaced via
-	// ResumptionAppData so the transport can run the ValidFor0RTT admission
-	// check before accepting 0-RTT.
-	s.resumptionAppData = appData
-	// Reconstruct the real ticket age from the obfuscated value the client
-	// reported and the ticket_age_add encoded in the ticket (RFC 8446
-	// §4.2.11.1); forwarded to EarlyDataAcceptor for 0-RTT anti-replay (§8).
-	//
-	// RFC 8446 §4.2.10 defines the operation as modular: age = (obfuscated −
-	// age_add) mod 2^32 — Go's uint32 subtraction IS that modular arithmetic.
-	// "obfuscated < age_add" is a legal wrap for honest clients near the end
-	// of a ticket's life (ageAdd is uniform random, ticket lifetime ≤ 7 days,
-	// so ~14% of tickets wrap in their final days); an earlier guard treated
-	// the wrap as forgery and mis-rejected those 0-RTT attempts. Freshness
-	// policy stays where it belongs: the EarlyDataAcceptor / AntiReplayCache
-	// compares the age against its max-age window (uint32's 49.7-day span is
-	// itself far outside any sane window).
-	s.resumptionRealAge = time.Duration(uint64(identities[0].ObfuscatedTicketAge-ageAdd)) * time.Millisecond
-	// Recompute the binder over the same transcript the client used: the
-	// ClientHello truncated just before the binders field (identities included,
-	// binders excluded, pre_shared_key ext_len kept full) — RFC 8446 §4.2.11.
+	// The binder transcript depends only on the identities list (identities
+	// included, binders excluded — RFC 8446 §4.2.11), which is the same for
+	// every identity, so it is reconstructed once here.
 	transcript, err := pskBinderTranscript(chMsg, identities)
 	if err != nil {
 		return err
 	}
-	expected, err := computeResumptionBinder(psk, transcript)
-	if err != nil {
-		return err
+	// NOTE: the slices returned by ticketKeys are CALLER-OWNED — the API does
+	// not guarantee fresh copies (a caller may return a shared static list),
+	// so they must not be zeroed here. Providers that hand out copies (e.g.
+	// quicgm's rotator) own their scrubbing.
+	keys := s.ticketKeys()
+	for i := range identities {
+		psk, appData, ageAdd, binding, err := DecryptSessionTicketWithData(keys, identities[i].Identity)
+		if err != nil {
+			// Unknown/expired/rotated-out ticket: ignore THIS identity and try
+			// the next (the "unknown PSKs SHOULD simply be ignored" of RFC 8446
+			// §4.2.11). Aborting here meant a server that rotated its TEKs
+			// could never again accept a resuming client, even for a full
+			// handshake. Expired tickets (validity window inside the ticket
+			// plaintext elapsed, 第四轮审计 P3) land on this same ignore path:
+			// errTicketExpired wraps errTicketUndecryptable, so
+			// errors.Is(err, errTicketUndecryptable) stays true for decline-site
+			// matching. Tickets issued before the binding trailer existed
+			// (v0x04 and earlier) fail at the version byte and are ignored the
+			// same way.
+			continue
+		}
+		// Resumption binding (RFC 8446 §4.6.1 with RFC 6066 §3, RFC 9001 §8.1):
+		// a session may only be resumed — and its 0-RTT data accepted — for the
+		// same server_name and the same ALPN protocol it was established with.
+		// A mismatch is no protocol violation (the client may simply connect to
+		// another virtual host on the same deployment, which shares the ticket
+		// keys), so this identity is ignored and the next one is tried.
+		if binding.ServerName != s.serverName || binding.ALPN != s.negotiatedProto {
+			memsecure.ZeroBytes(psk)
+			continue
+		}
+		expected, err := computeResumptionBinder(psk, transcript)
+		if err != nil {
+			memsecure.ZeroBytes(psk)
+			return err
+		}
+		if !equalConstantTime(expected, binders[i]) {
+			// The identity decrypted but the binder does not match: a genuinely
+			// forged or corrupted pre_shared_key. Abort (the connection may be
+			// under attack), zeroing the recovered PSK first — it is real key
+			// material that must not linger in the error path.
+			memsecure.ZeroBytes(psk)
+			return errors.New("tls13gm: PSK binder verification failed")
+		}
+		// The opaque application data the issuing server embedded in the
+		// ticket (for QUIC: its transport parameters at issuance). Surfaced via
+		// ResumptionAppData so the transport can run the ValidFor0RTT admission
+		// check before accepting 0-RTT.
+		s.resumptionAppData = appData
+		// Reconstruct the real ticket age from the obfuscated value the client
+		// reported and the ticket_age_add encoded in the ticket (RFC 8446
+		// §4.2.11.1); forwarded to EarlyDataAcceptor for 0-RTT anti-replay (§8).
+		//
+		// RFC 8446 §4.2.10 defines the operation as modular: age = (obfuscated −
+		// age_add) mod 2^32 — Go's uint32 subtraction IS that modular arithmetic.
+		// "obfuscated < age_add" is a legal wrap for honest clients near the end
+		// of a ticket's life (ageAdd is uniform random, ticket lifetime ≤ 7 days,
+		// so ~14% of tickets wrap in their final days); an earlier guard treated
+		// the wrap as forgery and mis-rejected those 0-RTT attempts. Freshness
+		// policy stays where it belongs: the EarlyDataAcceptor / AntiReplayCache
+		// compares the age against its max-age window (uint32's 49.7-day span is
+		// itself far outside any sane window).
+		s.resumptionRealAge = time.Duration(uint64(identities[i].ObfuscatedTicketAge-ageAdd)) * time.Millisecond
+		s.resumptionSelectedPSK = psk
+		s.resumptionSelectedIndex = uint16(i)
+		return nil
 	}
-	defer memsecure.ZeroBytes(expected)
-	if !equalConstantTime(expected, binders[0]) {
-		// The identity decrypted but the binder does not match: a genuinely
-		// forged or corrupted pre_shared_key. Abort (the connection may be
-		// under attack), zeroing the recovered PSK first — it is real key
-		// material that must not linger in the error path.
-		memsecure.ZeroBytes(psk)
-		return errors.New("tls13gm: PSK binder verification failed")
-	}
-	s.resumptionSelectedPSK = psk
+	// No identity could be decrypted: decline the whole offer (full handshake).
 	return nil
 }
 
 // ServerFlight builds the server's flight (ServerHello, EncryptedExtensions,
+// Certificate, CertificateVerify, Finished), derives the Handshake and
+// Application keys, and records each message in the transcript.
 // Certificate, CertificateVerify, Finished), derives the Handshake and
 // Application keys, and records each message in the transcript.
 func (s *ServerHandshaker) ServerFlight() (serverHello, encExt, certificate, certVerify, finished []byte, err error) {
@@ -1484,47 +1730,50 @@ func (s *ServerHandshaker) ServerFlight() (serverHello, encExt, certificate, cer
 	if !ok {
 		return fail(errors.New("tls13gm: unexpected ECDHE public key type"))
 	}
-	shMsg := &ServerHelloMsg{
-		LegacyVersion: uint16(VersionTLS12),
-		Random:        random,
-		CipherSuite:   TLS_SM4_GCM_SM3,
-		Extensions: []Extension{
-			{Type: ExtensionTypeSupportedVersions, Data: []byte{0x03, 0x04}},
-			{Type: ExtensionTypeKeyShare, Data: marshalServerKeyShare(CurveSM2, sm2.MarshalUncompressed(pub))},
+	shMsg := &serverHelloMsg{
+		LegacyVersion:   uint16(versionTLS12),
+		LegacySessionID: s.clientLegacySessionID,
+		Random:          random,
+		CipherSuite:     TLS_SM4_GCM_SM3,
+		Extensions: []extension{
+			{Type: extensionTypeSupportedVersions, Data: []byte{0x03, 0x04}},
+			{Type: extensionTypeKeyShare, Data: marshalServerKeyShare(curveSM2, sm2.MarshalUncompressed(pub))},
 		},
 	}
 	if s.resumptionSelectedPSK != nil {
-		// PSK resumption: select the offered identity (index 0). The
-		// ServerHello pre_shared_key extension carries the selected_identity
-		// (a single uint16).
-		shMsg.Extensions = append(shMsg.Extensions, Extension{Type: ExtensionTypePreSharedKey, Data: []byte{0x00, 0x00}})
+		// PSK resumption: echo the selected_identity (uint16) — the index of
+		// the identity the binder loop selected, which is the client's own
+		// position for it in pre_shared_key.
+		idx := make([]byte, 2)
+		binary.BigEndian.PutUint16(idx, s.resumptionSelectedIndex)
+		shMsg.Extensions = append(shMsg.Extensions, extension{Type: extensionTypePreSharedKey, Data: idx})
 	}
-	if serverHello, err = MarshalHandshakeMessage(shMsg); err != nil {
+	if serverHello, err = marshalHandshakeMessage(shMsg); err != nil {
 		return fail(err)
 	}
 	s.transcript.AddMessage(HandshakeTypeServerHello, serverHello[4:])
 
 	// --- Handshake secret + Handshake keys (transcript = CH+SH) ---
-	sharedSecret, err := CurveSM2ECDHE(s.ephemeral, clientPub)
+	sharedSecret, err := curveSM2ECDHE(s.ephemeral, clientPub)
 	if err != nil {
 		return fail(fmt.Errorf("tls13gm: ECDHE: %w", err))
 	}
 	defer memsecure.ZeroBytes(sharedSecret)
 	// PSK resumption: derive the early secret from the selected PSK; otherwise
-	// (nil) DeriveEarlySecret uses zeros. psk_dhe_ke still mixes ECDHE below.
-	earlySecret, err := DeriveEarlySecret(s.resumptionSelectedPSK)
+	// (nil) deriveEarlySecret uses zeros. psk_dhe_ke still mixes ECDHE below.
+	earlySecret, err := deriveEarlySecret(s.resumptionSelectedPSK)
 	if err != nil {
 		return fail(fmt.Errorf("tls13gm: derive early secret: %w", err))
 	}
 	defer memsecure.ZeroBytes(earlySecret)
-	s.handshakeSecret, err = DeriveHandshakeSecret(earlySecret, sharedSecret)
+	s.handshakeSecret, err = deriveHandshakeSecret(earlySecret, sharedSecret)
 	if err != nil {
 		return fail(err)
 	}
-	if s.clientHSTraffic, err = DeriveSecret(s.handshakeSecret, LabelClientHSTraffic, s.transcript.Sum()); err != nil {
+	if s.clientHSTraffic, err = deriveSecret(s.handshakeSecret, labelClientHSTraffic, s.transcript.Sum()); err != nil {
 		return fail(err)
 	}
-	if s.serverHSTraffic, err = DeriveSecret(s.handshakeSecret, LabelServerHSTraffic, s.transcript.Sum()); err != nil {
+	if s.serverHSTraffic, err = deriveSecret(s.handshakeSecret, labelServerHSTraffic, s.transcript.Sum()); err != nil {
 		return fail(err)
 	}
 	if s.secrets.ClientHandshakeKeys, err = DeriveQUICPacketKeys(s.clientHSTraffic); err != nil {
@@ -1541,9 +1790,9 @@ func (s *ServerHandshaker) ServerFlight() (serverHello, encExt, certificate, cer
 	s.secrets.ServerHandshakeTrafficSecret = append([]byte(nil), s.serverHSTraffic...)
 
 	// --- EncryptedExtensions (carries QUIC transport params if configured) ---
-	ee := &EncryptedExtensionsMsg{}
+	ee := &encryptedExtensionsMsg{}
 	if s.localTransportParams != nil {
-		ee.Extensions = append(ee.Extensions, Extension{Type: ExtensionTypeQUICTransportParams, Data: s.localTransportParams})
+		ee.Extensions = append(ee.Extensions, extension{Type: extensionTypeQUICTransportParams, Data: s.localTransportParams})
 	}
 	// ALPN (RFC 7301): echo the selected protocol — exactly one entry — so the
 	// client can complete its fail-closed negotiation check.
@@ -1552,7 +1801,7 @@ func (s *ServerHandshaker) ServerFlight() (serverHello, encExt, certificate, cer
 		if aerr != nil {
 			return nil, nil, nil, nil, nil, aerr
 		}
-		ee.Extensions = append(ee.Extensions, Extension{Type: ExtensionTypeALPN, Data: alpnExt})
+		ee.Extensions = append(ee.Extensions, extension{Type: extensionTypeALPN, Data: alpnExt})
 	}
 	// Accept the client's 0-RTT only when the early traffic keys were actually
 	// derived in HandleClientHello — which happens iff the policy (allowEarlyData
@@ -1560,59 +1809,59 @@ func (s *ServerHandshaker) ServerFlight() (serverHello, encExt, certificate, cer
 	// advertise acceptance while being unable to decrypt the 0-RTT.
 	if s.secrets.ClientEarlyKeys != nil {
 		s.acceptedEarlyData = true
-		ee.Extensions = append(ee.Extensions, Extension{Type: ExtensionTypeEarlyData})
+		ee.Extensions = append(ee.Extensions, extension{Type: extensionTypeEarlyData})
 	}
-	if encExt, err = MarshalHandshakeMessage(ee); err != nil {
+	if encExt, err = marshalHandshakeMessage(ee); err != nil {
 		return fail(err)
 	}
 	s.transcript.AddMessage(HandshakeTypeEncryptedExtensions, encExt[4:])
 
 	// --- Certificate / CertificateVerify (omitted in PSK resumption mode) ---
 	if s.resumptionSelectedPSK == nil {
-		if certificate, err = MarshalHandshakeMessage(&CertificateMsg{
-			CertificateList: []CertificateEntry{{Certificate: s.serverCert.Raw}},
+		if certificate, err = marshalHandshakeMessage(&certificateMsg{
+			CertificateList: []certificateEntry{{Certificate: s.serverCert.Raw}},
 		}); err != nil {
 			return fail(err)
 		}
 		s.transcript.AddMessage(HandshakeTypeCertificate, certificate[4:])
 
 		// --- CertificateVerify (sign over transcript = CH+SH+EE+Cert) ---
-		sig, err := SignCertificateVerify(s.serverKey, ServerCertificateVerifyContext, s.transcript.Sum())
+		sig, err := signCertificateVerify(s.serverKey, serverCertificateVerifyContext, s.transcript.Sum())
 		if err != nil {
 			return fail(err)
 		}
-		if certVerify, err = MarshalHandshakeMessage(&CertificateVerifyMsg{SignatureScheme: SM2SigSM3, Signature: sig}); err != nil {
+		if certVerify, err = marshalHandshakeMessage(&certificateVerifyMsg{SignatureScheme: SM2SigSM3, Signature: sig}); err != nil {
 			return fail(err)
 		}
 		s.transcript.AddMessage(HandshakeTypeCertificateVerify, certVerify[4:])
 	}
 
 	// --- Finished (verify_data over transcript = CH+SH+EE+Cert+CV) ---
-	serverFinishedKey, err := DeriveFinishedKey(s.serverHSTraffic)
+	serverFinishedKey, err := deriveFinishedKey(s.serverHSTraffic)
 	if err != nil {
 		return fail(err)
 	}
 	defer memsecure.ZeroBytes(serverFinishedKey)
-	verifyData, err := ComputeFinishedVerifyData(serverFinishedKey, s.transcript.Sum())
+	verifyData, err := computeFinishedVerifyData(serverFinishedKey, s.transcript.Sum())
 	if err != nil {
 		return fail(err)
 	}
 	defer memsecure.ZeroBytes(verifyData) // finished 消息副本已由 Marshal 复制
-	if finished, err = MarshalHandshakeMessage(&FinishedMsg{VerifyData: verifyData}); err != nil {
+	if finished, err = marshalHandshakeMessage(&finishedMsg{VerifyData: verifyData}); err != nil {
 		return fail(err)
 	}
 	s.transcript.AddMessage(HandshakeTypeFinished, finished[4:])
 
 	// --- Application keys (transcript = CH..server Finished) ---
-	s.masterSecret, err = DeriveMasterSecret(s.handshakeSecret)
+	s.masterSecret, err = deriveMasterSecret(s.handshakeSecret)
 	if err != nil {
 		return fail(err)
 	}
-	cAP, err := DeriveSecret(s.masterSecret, LabelClientAPTraffic, s.transcript.Sum())
+	cAP, err := deriveSecret(s.masterSecret, labelClientAPTraffic, s.transcript.Sum())
 	if err != nil {
 		return fail(err)
 	}
-	sAP, err := DeriveSecret(s.masterSecret, LabelServerAPTraffic, s.transcript.Sum())
+	sAP, err := deriveSecret(s.masterSecret, labelServerAPTraffic, s.transcript.Sum())
 	if err != nil {
 		return fail(err)
 	}
@@ -1641,18 +1890,18 @@ func (s *ServerHandshaker) HandleClientFinished(cf []byte) error {
 	if mt != HandshakeTypeFinished {
 		return fmt.Errorf("tls13gm: expected client Finished, got type %d", mt)
 	}
-	var fin FinishedMsg
+	var fin finishedMsg
 	if err := fin.unmarshalBody(body); err != nil {
 		return fmt.Errorf("tls13gm: client Finished: %w", err)
 	}
 	// Client Finished verify_data is over the transcript CH..server Finished
 	// (the client Finished not yet added).
-	finishedKey, err := DeriveFinishedKey(s.clientHSTraffic)
+	finishedKey, err := deriveFinishedKey(s.clientHSTraffic)
 	if err != nil {
 		return err
 	}
 	defer memsecure.ZeroBytes(finishedKey)
-	expected, err := ComputeFinishedVerifyData(finishedKey, s.transcript.Sum())
+	expected, err := computeFinishedVerifyData(finishedKey, s.transcript.Sum())
 	if err != nil {
 		return err
 	}
@@ -1663,7 +1912,7 @@ func (s *ServerHandshaker) HandleClientFinished(cf []byte) error {
 	s.transcript.AddMessage(mt, body)
 	// Resumption master secret over the full transcript (CH..client Finished);
 	// seeds NewSessionTicket for a future PSK resumption.
-	s.resumptionMasterSecret, err = DeriveResumptionMasterSecret(s.masterSecret, s.transcript.Sum())
+	s.resumptionMasterSecret, err = deriveResumptionMasterSecret(s.masterSecret, s.transcript.Sum())
 	if err != nil {
 		s.phase = serverFailed // transcript mutated; retries would double-add
 		return fmt.Errorf("tls13gm: derive resumption master secret: %w", err)
@@ -1690,13 +1939,11 @@ func (c *ClientHandshaker) EarlyDataAccepted() bool { return c.earlyDataAccepted
 // expected to discard the CH1-era 0-RTT keys at HRR time instead.
 func (c *ClientHandshaker) EarlyDataOffered() bool { return c.offerEarlyData }
 
-// DiscardEarlyKeys zeroes and drops the client's 0-RTT keys (called by the
-// transport when the server rejects early data, or after a HelloRetryRequest).
+// DiscardEarlyKeys zeroes and drops the client's 0-RTT keys and early traffic
+// secret (called by the transport when the server rejects early data, or after
+// a HelloRetryRequest).
 func (c *ClientHandshaker) DiscardEarlyKeys() {
-	if c.secrets.ClientEarlyKeys != nil {
-		c.secrets.ClientEarlyKeys.Zero()
-		c.secrets.ClientEarlyKeys = nil
-	}
+	c.secrets.discardEarly()
 }
 
 // NegotiatedProtocol returns the ALPN protocol the server selected in
@@ -1752,18 +1999,21 @@ func (s *ServerHandshaker) NewSessionTicketWithData(ticketLifetime uint32, appDa
 		return nil, fmt.Errorf("tls13gm: generate ticket_age_add: %w", err)
 	}
 	ticketAgeAdd := binary.BigEndian.Uint32(ageAddBytes[:])
-	psk, err := DeriveResumptionPSK(s.resumptionMasterSecret, nonce[:])
+	psk, err := deriveResumptionPSKWithMode(s.resumptionMasterSecret, nonce[:], s.resumptionPSKMode)
 	if err != nil {
 		return nil, err
 	}
 	// Encrypt the PSK into the opaque ticket identity under the current TEK.
 	// ticketKeys()[0] is the current key; DecryptSessionTicket will also try
-	// historical keys during rotation.
+	// historical keys during rotation. The ticket is bound to this session's
+	// server_name and ALPN protocol, so it can only be resumed for them.
 	keys := s.ticketKeys()
 	if len(keys) == 0 {
+		memsecure.ZeroBytes(psk)
 		return nil, errors.New("tls13gm: session-ticket key list is empty")
 	}
-	ticket, err := EncryptSessionTicketWithData(keys[0], psk, ticketAgeAdd, ticketLifetime, appData)
+	ticket, err := EncryptSessionTicketWithData(keys[0], psk, ticketAgeAdd, ticketLifetime, appData,
+		TicketBinding{ServerName: s.serverName, ALPN: s.negotiatedProto})
 	if err != nil {
 		memsecure.ZeroBytes(psk) // never linger key material in an error path
 		return nil, fmt.Errorf("tls13gm: encrypt session ticket: %w", err)
@@ -1771,7 +2021,7 @@ func (s *ServerHandshaker) NewSessionTicketWithData(ticketLifetime uint32, appDa
 	// The PSK now lives (encrypted) inside the ticket; the plaintext copy is
 	// no longer needed.
 	memsecure.ZeroBytes(psk)
-	return MarshalHandshakeMessage(&NewSessionTicketMsg{
+	return marshalHandshakeMessage(&newSessionTicketMsg{
 		TicketLifetime: ticketLifetime,
 		TicketAgeAdd:   ticketAgeAdd,
 		TicketNonce:    nonce[:],
@@ -1792,7 +2042,7 @@ func offersPSKDHEKE(modesExt []byte) bool {
 		return false
 	}
 	for _, m := range modesExt[1 : 1+listLen] {
-		if m == PSKKeyExchangeModeDHEKE {
+		if m == pskKeyExchangeModeDHEKE {
 			return true
 		}
 	}
@@ -1844,16 +2094,14 @@ func containsUint16List(data []byte, lenSize int, want uint16) bool {
 // exactly the key that provides forward secrecy, so leaving it on the heap
 // after teardown lets a later memory disclosure (crash dump, core file, heap
 // inspection) recover the connection's shared secret and decrypt recorded
-// traffic — defeating PFS. big.Int exposes no zeroing API; SetInt64(0) is the
-// pattern documented by internal/memsecure (the stale backing words become
-// unreachable garbage; overwriting the value removes the reachable copy).
+// traffic — defeating PFS. ZeroInt overwrites every limb of the backing
+// array; SetInt64(0), used here before, only truncates the limb slice and
+// leaves the scalar in place.
 func zeroEphemeral(priv *sm2.PrivateKey) {
 	if priv == nil {
 		return
 	}
-	if priv.D != nil {
-		priv.D.SetInt64(0)
-	}
+	memsecure.ZeroInt(priv.D)
 }
 
 // Zero securely zeroes every secret-bearing field held by the

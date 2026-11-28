@@ -9,12 +9,30 @@
 // the marshal and the load path ([ErrPasswordRequired],
 // [ErrPlaintextKeyRejected]): the fail-closed posture is deliberate.
 //
+// [MarshalEncryptedPrivateKey] also refuses a password shorter than
+// [MinPasswordLength] ([ErrPasswordTooShort]). The 600,000 PBKDF2 iterations
+// only set the cost per guess; a one- or two-character password leaves an
+// offline attacker almost nothing to search. That floor applies to
+// encryption only: [LoadEncryptedPrivateKey] still opens a file written under
+// a shorter password, so an upgrade cannot lock out an existing CA key.
+// Re-encrypt such keys to migrate.
+//
 // The encrypted output is format-compatible with
 // [github.com/iuboy/pollux-go/smx509].DecryptPEMPrivateKey, so Marshal and
 // Load form a closed loop within pollux-go:
 //
 //	pem, _ := keycrypt.MarshalEncryptedPrivateKey(key, password)
 //	der, _ := keycrypt.LoadEncryptedPrivateKey(pem, password)
+//
+// # Interoperability
+//
+// PBES2 with AES-256-GCM is not a scheme RFC 8018 defines (its appendix B.2
+// specifies the AES-CBC-Pad schemes only), and OpenSSL neither reads nor
+// writes it ("pkcs8: AEAD ciphers not supported", checked with OpenSSL 4.1.0).
+// Files produced here therefore interoperate only with software that follows
+// the same convention — gmsm and tools built on it. A key that a third-party
+// PKCS#8 consumer has to open needs a CBC-Pad scheme, which this package does
+// not emit.
 //
 // # Generation side
 //

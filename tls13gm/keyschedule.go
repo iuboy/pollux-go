@@ -27,7 +27,7 @@ func (t *TrafficKeys) Zero() {
 	memsecure.ZeroBytes(t.IV)
 }
 
-// DeriveEarlySecret computes the early secret from the IKM (PSK or zeros).
+// deriveEarlySecret computes the early secret from the IKM (PSK or zeros).
 // salt is all zeros for the initial extract.
 //
 // When ikm is empty (nil or zero-length) it is replaced with a zero string of
@@ -41,22 +41,22 @@ func (t *TrafficKeys) Zero() {
 // zero-default would silently produce a full-handshake early secret instead
 // of a PSK-bound one, defeating resumption. The HandshakeSecrets /
 // NewClientHandshakerWithConfig / NewServerHandshakerWithConfig constructors
-// route the PSK correctly; direct callers of DeriveEarlySecret should check
+// route the PSK correctly; direct callers of deriveEarlySecret should check
 // len(ikm) > 0 before calling if they intend PSK mode.
-func DeriveEarlySecret(ikm []byte) ([]byte, error) {
+func deriveEarlySecret(ikm []byte) ([]byte, error) {
 	if len(ikm) == 0 {
 		ikm = make([]byte, sm3.Size)
 	}
 	return sm3.HKDFExtract(nil, ikm)
 }
 
-// DeriveHandshakeSecret derives the handshake secret from the early secret
+// deriveHandshakeSecret derives the handshake secret from the early secret
 // and the shared secret from ECDHE key exchange.
-func DeriveHandshakeSecret(earlySecret, sharedSecret []byte) ([]byte, error) {
+func deriveHandshakeSecret(earlySecret, sharedSecret []byte) ([]byte, error) {
 	// The "derived" label uses an empty transcript (RFC 8446 §7.1), i.e. the
 	// SM3 hash of the empty string.
 	emptyHash := sm3.Sum(nil)
-	derivedSecret, err := DeriveSecret(earlySecret, LabelDerived, emptyHash[:])
+	derivedSecret, err := deriveSecret(earlySecret, labelDerived, emptyHash[:])
 	if err != nil {
 		return nil, fmt.Errorf("tls13gm: derive handshake derived secret: %w", err)
 	}
@@ -69,10 +69,10 @@ func DeriveHandshakeSecret(earlySecret, sharedSecret []byte) ([]byte, error) {
 	return sm3.HKDFExtract(derivedSecret, sharedSecret)
 }
 
-// DeriveMasterSecret derives the master secret from the handshake secret.
-func DeriveMasterSecret(handshakeSecret []byte) ([]byte, error) {
+// deriveMasterSecret derives the master secret from the handshake secret.
+func deriveMasterSecret(handshakeSecret []byte) ([]byte, error) {
 	emptyHash := sm3.Sum(nil)
-	derivedSecret, err := DeriveSecret(handshakeSecret, LabelDerived, emptyHash[:])
+	derivedSecret, err := deriveSecret(handshakeSecret, labelDerived, emptyHash[:])
 	if err != nil {
 		return nil, fmt.Errorf("tls13gm: derive master derived secret: %w", err)
 	}
@@ -84,12 +84,17 @@ func DeriveMasterSecret(handshakeSecret []byte) ([]byte, error) {
 // DeriveTrafficKeys derives the key and IV from a traffic secret.
 // keyLen is the AEAD key length in bytes (16 for SM4-GCM).
 // ivLen is the AEAD nonce length in bytes (12 for TLS 1.3).
+//
+// It is the TLS record layer's counterpart of DeriveQUICPacketKeys: a
+// consumer that protects TLS records instead of QUIC packets calls it on a
+// traffic secret from HandshakeSecrets and feeds the result to NewAEAD. QUIC
+// transports have no use for it.
 func DeriveTrafficKeys(trafficSecret []byte, keyLen, ivLen int) (TrafficKeys, error) {
-	key, err := HKDFExpandLabel(trafficSecret, LabelKey, nil, keyLen)
+	key, err := hkdfExpandLabel(trafficSecret, labelKey, nil, keyLen)
 	if err != nil {
 		return TrafficKeys{}, fmt.Errorf("tls13gm: derive traffic key: %w", err)
 	}
-	iv, err := HKDFExpandLabel(trafficSecret, LabelIV, nil, ivLen)
+	iv, err := hkdfExpandLabel(trafficSecret, labelIV, nil, ivLen)
 	if err != nil {
 		// Zero the already-derived key on the IV error path so it does not
 		// linger on the heap. Mirrors DeriveQUICPacketKeys (quic_keys.go).
@@ -99,18 +104,18 @@ func DeriveTrafficKeys(trafficSecret []byte, keyLen, ivLen int) (TrafficKeys, er
 	return TrafficKeys{Key: key, IV: iv}, nil
 }
 
-// DeriveFinishedKey computes the finished_key used for the Finished message.
-func DeriveFinishedKey(trafficSecret []byte) ([]byte, error) {
-	return HKDFExpandLabel(trafficSecret, LabelFinished, nil, sm3.Size)
+// deriveFinishedKey computes the finished_key used for the Finished message.
+func deriveFinishedKey(trafficSecret []byte) ([]byte, error) {
+	return hkdfExpandLabel(trafficSecret, labelFinished, nil, sm3.Size)
 }
 
-// ComputeFinishedVerifyData computes the verify_data for a Finished message.
-// finishedKey is from DeriveFinishedKey, transcriptHash is the hash of the
+// computeFinishedVerifyData computes the verify_data for a Finished message.
+// finishedKey is from deriveFinishedKey, transcriptHash is the hash of the
 // handshake transcript.
 //
 // Per RFC 8446 §4.4.4: verify_data = HMAC(finished_key, transcript_hash).
 // This uses HMAC-SM3, NOT HKDF-Expand-Label.
-func ComputeFinishedVerifyData(finishedKey, transcriptHash []byte) ([]byte, error) {
+func computeFinishedVerifyData(finishedKey, transcriptHash []byte) ([]byte, error) {
 	if len(finishedKey) == 0 {
 		return nil, errors.New("tls13gm: finishedKey is empty")
 	}
@@ -119,40 +124,90 @@ func ComputeFinishedVerifyData(finishedKey, transcriptHash []byte) ([]byte, erro
 	return mac.Sum(nil), nil
 }
 
-// DeriveResumptionPSK derives the PSK from the resumption master secret
-// and the NewSessionTicket.ticket_nonce.
-func DeriveResumptionPSK(resumptionMasterSecret, ticketNonce []byte) ([]byte, error) {
-	return HKDFExpandLabel(resumptionMasterSecret, LabelResumption, ticketNonce, sm3.Size)
+// ResumptionPSKMode selects the label that derives a resumption PSK from the
+// resumption master secret (RFC 8446 §4.6.1 with §7.1).
+//
+// Both ends of a resumption must agree on it: the server when it issues
+// tickets, the client when it turns a NewSessionTicket into a PSK. If they
+// disagree the client derives a different PSK, its binder fails, and the
+// server aborts the handshake with a binder error (it cannot tell a label
+// mismatch from a forged ticket).
+type ResumptionPSKMode int
+
+const (
+	// ResumptionPSKTongsuo derives the PSK with the label "resumption", the
+	// value Tongsuo/BabaSSL use instead of the RFC's "res psk". It is the zero
+	// value, hence the default: pollux-go interoperates with Tongsuo out of
+	// the box, and pollux ↔ pollux is unaffected either way.
+	ResumptionPSKTongsuo ResumptionPSKMode = iota
+	// ResumptionPSKRFC8446 derives the PSK with the RFC 8446 §7.1 label
+	// "res psk". Select it to resume against an RFC 8446-conformant peer —
+	// any RFC 8998 implementation other than Tongsuo/BabaSSL.
+	ResumptionPSKRFC8446
+)
+
+// label returns the HKDF-Expand-Label label of the mode. An unknown mode
+// falls back to the default rather than failing a handshake at derivation
+// time.
+func (m ResumptionPSKMode) label() string {
+	if m == ResumptionPSKRFC8446 {
+		return labelResumptionRFC8446
+	}
+	return labelResumption
 }
 
-// DeriveResumptionMasterSecret derives the resumption master secret.
-func DeriveResumptionMasterSecret(masterSecret []byte, transcriptHash []byte) ([]byte, error) {
-	return DeriveSecret(masterSecret, LabelResumptionMaster, transcriptHash)
+// deriveResumptionPSK derives the PSK from the resumption master secret
+// and the NewSessionTicket.ticket_nonce, with the default label
+// (ResumptionPSKTongsuo). See deriveResumptionPSKWithMode for the RFC 8446
+// label.
+func deriveResumptionPSK(resumptionMasterSecret, ticketNonce []byte) ([]byte, error) {
+	return deriveResumptionPSKWithMode(resumptionMasterSecret, ticketNonce, ResumptionPSKTongsuo)
 }
 
-// DeriveExporterMasterSecret derives the exporter master secret.
-func DeriveExporterMasterSecret(masterSecret []byte, transcriptHash []byte) ([]byte, error) {
-	return DeriveSecret(masterSecret, LabelExporterMaster, transcriptHash)
+// deriveResumptionPSKWithMode is deriveResumptionPSK with an explicit
+// ResumptionPSKMode.
+func deriveResumptionPSKWithMode(resumptionMasterSecret, ticketNonce []byte, mode ResumptionPSKMode) ([]byte, error) {
+	return hkdfExpandLabel(resumptionMasterSecret, mode.label(), ticketNonce, sm3.Size)
 }
 
-// DeriveEarlyTrafficKeys derives the 0-RTT QUIC packet keys from a resumption
-// PSK (RFC 8446 §7.1: client_early_traffic_secret = DeriveSecret(Early Secret,
-// "c e traffic", transcript)). transcriptHash is Hash(ClientHello) — the
-// ClientHello carrying the early_data + pre_shared_key extensions. The client
-// uses these keys to encrypt early data before the server responds; the server
-// derives the same keys from the PSK to decrypt it.
-func DeriveEarlyTrafficKeys(psk, transcriptHash []byte) (*QUICPacketKeys, error) {
-	earlySecret, err := DeriveEarlySecret(psk)
+// deriveResumptionMasterSecret derives the resumption master secret.
+func deriveResumptionMasterSecret(masterSecret []byte, transcriptHash []byte) ([]byte, error) {
+	return deriveSecret(masterSecret, labelResumptionMaster, transcriptHash)
+}
+
+// deriveExporterMasterSecret derives the exporter master secret.
+func deriveExporterMasterSecret(masterSecret []byte, transcriptHash []byte) ([]byte, error) {
+	return deriveSecret(masterSecret, labelExporterMaster, transcriptHash)
+}
+
+// deriveEarlyTrafficKeys derives the 0-RTT QUIC packet keys and the client
+// early traffic secret they come from, from a resumption PSK (RFC 8446 §7.1:
+// client_early_traffic_secret = Derive-Secret(Early Secret, "c e traffic",
+// transcript)). transcriptHash is Hash(ClientHello) — the ClientHello carrying
+// the early_data + pre_shared_key extensions. The client uses these keys to
+// encrypt early data before the server responds; the server derives the same
+// keys from the PSK to decrypt it.
+//
+// The returned secret is handed over to the caller: it goes into
+// HandshakeSecrets.ClientEarlyTrafficSecret for a consumer that needs the
+// secret itself (a TLS record layer deriving 0-RTT record keys), and is
+// zeroed together with the early keys.
+func deriveEarlyTrafficKeys(psk, transcriptHash []byte) (*QUICPacketKeys, []byte, error) {
+	earlySecret, err := deriveEarlySecret(psk)
 	if err != nil {
-		return nil, fmt.Errorf("tls13gm: derive early secret for 0-RTT keys: %w", err)
+		return nil, nil, fmt.Errorf("tls13gm: derive early secret for 0-RTT keys: %w", err)
 	}
 	defer memsecure.ZeroBytes(earlySecret)
-	earlyTraffic, err := DeriveSecret(earlySecret, LabelClientEarlyTraffic, transcriptHash)
+	earlyTraffic, err := deriveSecret(earlySecret, labelClientEarlyTraffic, transcriptHash)
 	if err != nil {
-		return nil, fmt.Errorf("tls13gm: derive client early traffic secret: %w", err)
+		return nil, nil, fmt.Errorf("tls13gm: derive client early traffic secret: %w", err)
 	}
-	defer memsecure.ZeroBytes(earlyTraffic) // QUICPacketKeys 内部持有独立的派生副本
-	return DeriveQUICPacketKeys(earlyTraffic)
+	keys, err := DeriveQUICPacketKeys(earlyTraffic) // QUICPacketKeys 持有独立的派生副本
+	if err != nil {
+		memsecure.ZeroBytes(earlyTraffic)
+		return nil, nil, err
+	}
+	return keys, earlyTraffic, nil
 }
 
 // ZeroBytes overwrites b with zeros. Exported thin wrapper over the internal

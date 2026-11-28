@@ -2,19 +2,19 @@ package tls13gm
 
 import "fmt"
 
-// CertificateVerifyMsg is the TLS 1.3 CertificateVerify message
+// certificateVerifyMsg is the TLS 1.3 CertificateVerify message
 // (RFC 8446 §4.4.3): a signature scheme and its signature. The signed content
 // (64 × 0x20 || context || 0x00 || SM3(transcript)) is built and verified by
-// signature.go's Sign/VerifyCertificateVerify; this message only carries the
+// signature.go's Sign/verifyCertificateVerify; this message only carries the
 // wire payload.
-type CertificateVerifyMsg struct {
+type certificateVerifyMsg struct {
 	SignatureScheme uint16
 	Signature       []byte
 }
 
-func (*CertificateVerifyMsg) msgType() uint8 { return HandshakeTypeCertificateVerify }
+func (*certificateVerifyMsg) msgType() uint8 { return HandshakeTypeCertificateVerify }
 
-func (m *CertificateVerifyMsg) marshalBody() ([]byte, error) {
+func (m *certificateVerifyMsg) marshalBody() ([]byte, error) {
 	if len(m.Signature) > 0xFFFF {
 		return nil, fmt.Errorf("tls13gm: CertificateVerify signature length %d exceeds 16 bits", len(m.Signature))
 	}
@@ -27,7 +27,7 @@ func (m *CertificateVerifyMsg) marshalBody() ([]byte, error) {
 	return out, nil
 }
 
-func (m *CertificateVerifyMsg) unmarshalBody(b []byte) error {
+func (m *certificateVerifyMsg) unmarshalBody(b []byte) error {
 	if len(b) < 4 {
 		return fmt.Errorf("tls13gm: CertificateVerify truncated (have %d bytes)", len(b))
 	}

@@ -38,13 +38,16 @@ import (
 // Config.GMSM4GCM is set. Returns (nil, false, nil) when the GM path is
 // disabled, leaving the caller to use the upstream crypto/tls-backed
 // constructor; a non-nil error means the GM path was selected but construction
-// failed, and the caller must fail the connection.
+// failed, and the caller must fail the connection. rttStats is the
+// connection's RTT statistics, handed to the GM setup for its key-phase
+// retention timer.
 func newGMCryptoSetupServerHook(
 	conf *Config,
 	clientDestConnID protocol.ConnectionID,
 	params *wire.TransportParameters,
 	logger utils.Logger,
 	version protocol.Version,
+	rttStats *utils.RTTStats,
 ) (handshake.CryptoSetup, bool, error) {
 	if !conf.GMSM4GCM {
 		return nil, false, nil
@@ -71,6 +74,7 @@ func newGMCryptoSetupServerHook(
 	if err != nil {
 		return nil, true, fmt.Errorf("GM server CryptoSetup init failed: %w", err)
 	}
+	cs.SetRTTStats(rttStats)
 	return cs, true, nil
 }
 
@@ -78,13 +82,16 @@ func newGMCryptoSetupServerHook(
 // Config.GMSM4GCM is set. Returns (nil, false, nil) when the GM path is
 // disabled, leaving the caller to use the upstream crypto/tls-backed
 // constructor; a non-nil error means the GM path was selected but construction
-// failed, and the caller must fail the connection.
+// failed, and the caller must fail the connection. rttStats is the
+// connection's RTT statistics, handed to the GM setup for its key-phase
+// retention timer.
 func newGMCryptoSetupClientHook(
 	conf *Config,
 	destConnID protocol.ConnectionID,
 	params *wire.TransportParameters,
 	logger utils.Logger,
 	version protocol.Version,
+	rttStats *utils.RTTStats,
 ) (handshake.CryptoSetup, bool, error) {
 	if !conf.GMSM4GCM {
 		return nil, false, nil
@@ -101,5 +108,6 @@ func newGMCryptoSetupClientHook(
 	if err != nil {
 		return nil, true, fmt.Errorf("GM client CryptoSetup init failed: %w", err)
 	}
+	cs.SetRTTStats(rttStats)
 	return cs, true, nil
 }

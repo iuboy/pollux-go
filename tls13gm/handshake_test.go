@@ -175,6 +175,7 @@ func TestHandshakeSecrets_ZeroAll(t *testing.T) {
 			ClientHandshakeKeys:            hsKeys,
 			ClientHandshakeTrafficSecret:   bytes.Repeat([]byte{0x01}, 32),
 			ServerApplicationTrafficSecret: bytes.Repeat([]byte{0x02}, 32),
+			ClientEarlyTrafficSecret:       bytes.Repeat([]byte{0x03}, 32),
 		}
 	}
 
@@ -182,12 +183,16 @@ func TestHandshakeSecrets_ZeroAll(t *testing.T) {
 	h := build()
 	origClientHS := append([]byte(nil), h.ClientHandshakeTrafficSecret...)
 	origServerAP := append([]byte(nil), h.ServerApplicationTrafficSecret...)
+	origEarly := append([]byte(nil), h.ClientEarlyTrafficSecret...)
 	h.Zero()
 	if !bytes.Equal(h.ClientHandshakeTrafficSecret, origClientHS) {
 		t.Error("Zero() must not clear ClientHandshakeTrafficSecret")
 	}
 	if !bytes.Equal(h.ServerApplicationTrafficSecret, origServerAP) {
 		t.Error("Zero() must not clear ServerApplicationTrafficSecret")
+	}
+	if !bytes.Equal(h.ClientEarlyTrafficSecret, origEarly) {
+		t.Error("Zero() must not clear ClientEarlyTrafficSecret")
 	}
 	// Packet keys ARE zeroed by Zero().
 	if h.ClientHandshakeKeys.AEADKey != nil {
@@ -209,6 +214,11 @@ func TestHandshakeSecrets_ZeroAll(t *testing.T) {
 	}
 	if h2.ClientHandshakeKeys.AEADKey != nil {
 		t.Error("ZeroAll should have zeroed ClientHandshakeKeys.AEADKey")
+	}
+	for i, b := range h2.ClientEarlyTrafficSecret {
+		if b != 0 {
+			t.Errorf("ZeroAll left nonzero byte at ClientEarlyTrafficSecret[%d]", i)
+		}
 	}
 
 	// Nil receivers and empty secrets must not panic.
@@ -328,7 +338,7 @@ func TestHandleNewSessionTicket_RejectsOversizedLifetime(t *testing.T) {
 	}
 	// clientFinishedSent 已为 true;直接构造 lifetime 超限的 NST 消息,
 	// 守卫必须在其派生 RMS 之前拒绝。
-	oversized, err := MarshalHandshakeMessage(&NewSessionTicketMsg{
+	oversized, err := marshalHandshakeMessage(&newSessionTicketMsg{
 		TicketLifetime: 604801, // RFC 8446 §4.6.1 上限 604800 + 1
 		TicketAgeAdd:   0x01020304,
 		TicketNonce:    bytes.Repeat([]byte{0x07}, 16),
@@ -354,19 +364,19 @@ func TestHandleNewSessionTicket_RejectsOversizedLifetime(t *testing.T) {
 // 消息字节)。pskExtData 为 nil 时不携带 pre_shared_key 扩展。
 func buildTestServerHello(t *testing.T, sessionID []byte, pskExtData []byte) []byte {
 	t.Helper()
-	sh := &ServerHelloMsg{
-		LegacyVersion:   uint16(VersionTLS12),
+	sh := &serverHelloMsg{
+		LegacyVersion:   uint16(versionTLS12),
 		Random:          [32]byte{}, // 非哨兵值,不会被误判为 HRR
 		LegacySessionID: sessionID,
 		CipherSuite:     TLS_SM4_GCM_SM3,
-		Extensions: []Extension{
-			{Type: ExtensionTypeSupportedVersions, Data: []byte{0x03, 0x04}},
+		Extensions: []extension{
+			{Type: extensionTypeSupportedVersions, Data: []byte{0x03, 0x04}},
 		},
 	}
 	if pskExtData != nil {
-		sh.Extensions = append(sh.Extensions, Extension{Type: ExtensionTypePreSharedKey, Data: pskExtData})
+		sh.Extensions = append(sh.Extensions, extension{Type: extensionTypePreSharedKey, Data: pskExtData})
 	}
-	full, err := MarshalHandshakeMessage(sh)
+	full, err := marshalHandshakeMessage(sh)
 	if err != nil {
 		t.Fatalf("marshal ServerHello: %v", err)
 	}
@@ -406,14 +416,14 @@ func TestClientHandleHelloRetryRequest_RejectsLegacySessionIDEcho(t *testing.T) 
 	if _, err := client.ClientHello(); err != nil {
 		t.Fatalf("ClientHello: %v", err)
 	}
-	hrr := &ServerHelloMsg{
-		LegacyVersion:   uint16(VersionTLS12),
+	hrr := &serverHelloMsg{
+		LegacyVersion:   uint16(versionTLS12),
 		Random:          helloRetryRequestRandom,
 		LegacySessionID: []byte("echo"),
 		CipherSuite:     TLS_SM4_GCM_SM3,
-		Extensions:      []Extension{{Type: ExtensionTypeSupportedVersions, Data: []byte{0x03, 0x04}}},
+		Extensions:      []extension{{Type: extensionTypeSupportedVersions, Data: []byte{0x03, 0x04}}},
 	}
-	full, err := MarshalHandshakeMessage(hrr)
+	full, err := marshalHandshakeMessage(hrr)
 	if err != nil {
 		t.Fatalf("marshal HRR: %v", err)
 	}

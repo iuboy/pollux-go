@@ -6,9 +6,9 @@
 // surfaces handshake progress as the Event sequence quic-go's connection layer
 // expects (see connection.go handleHandshakeEvents).
 //
-// P0 scope: 1-RTT only. No HRR, PSK, 0-RTT, session resumption, or key update.
-// Get0RTTSealer/Opener and GetSessionTicket return "not available"; key phase is
-// fixed; SetLargest1RTTAcked is a no-op. P1–P3 fill those in.
+// Scope: 1-RTT with key update (gm_updatable.go), PSK resumption and 0-RTT,
+// and post-handshake NewSessionTicket delivery. See gm_sealer.go for the
+// packet-protection adapters and quic-go/PATCHES.md for the change history.
 
 package handshake
 
@@ -18,9 +18,11 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"time"
 
 	"github.com/iuboy/pollux-go/tls13gm"
 	"github.com/quic-go/quic-go/internal/protocol"
+	"github.com/quic-go/quic-go/internal/qerr"
 	"github.com/quic-go/quic-go/internal/utils"
 	"github.com/quic-go/quic-go/internal/wire"
 )
@@ -28,6 +30,9 @@ import (
 // GMCryptoSetup drives an RFC 8998 GM TLS 1.3 handshake for a QUIC connection.
 // It implements CryptoSetup.
 type GMCryptoSetup struct {
+	// rttStats is the connection's RTT statistics (SetRTTStats); the 1-RTT AEAD
+	// reads them when it schedules dropping a previous key phase.
+	rttStats    *utils.RTTStats
 	perspective protocol.Perspective
 	version     protocol.Version
 	logger      utils.Logger
@@ -146,7 +151,7 @@ func NewGMCryptoSetupClient(
 		onClientSessionTicket: onClientSessionTicket,
 		// 深拷贝切断与调用方 ClientConfig.ResumptionAppData 的别名
 		// （与 tls13gm 构造器的切片拷贝语义一致）。
-		restoredParamsRaw:     append([]byte(nil), clientCfg.ResumptionAppData...),
+		restoredParamsRaw: append([]byte(nil), clientCfg.ResumptionAppData...),
 	}
 	if err := g.initInitialKeys(hs.Secrets()); err != nil {
 		return nil, err
@@ -178,6 +183,22 @@ func NewGMCryptoSetupServer(
 		cfg.TransportParameters = tp.Marshal(protocol.PerspectiveServer)
 	}
 	cfg.AllowEarlyData = cfg.AllowEarlyData && allow0RTT
+	// 0-RTT admission order. tls13gm calls EarlyDataAcceptor right after it has
+	// validated the resumption ticket, and the acceptor quicgm installs records
+	// the attempt in the anti-replay cache — which makes the ticket single-use.
+	// The ticket's saved transport parameters must therefore be checked BEFORE
+	// that acceptor runs: an attempt whose parameters no longer admit 0-RTT is
+	// refused without spending the ticket's single use, so a later attempt can
+	// still resume with it. Wrap the caller's acceptor with that check;
+	// savedParamsValidFor0RTT (handleOneServer) stays as the backstop.
+	if accept := cfg.EarlyDataAcceptor; accept != nil {
+		cfg.EarlyDataAcceptor = func(psk, appData []byte, realAge time.Duration) bool {
+			if !savedParamsAdmit0RTT(tp, appData, logger) {
+				return false
+			}
+			return accept(psk, appData, realAge)
+		}
+	}
 	hs, err := tls13gm.NewServerHandshakerWithConfig(cfg)
 	if err != nil {
 		return nil, err
@@ -194,6 +215,20 @@ func NewGMCryptoSetupServer(
 		return nil, err
 	}
 	return g, nil
+}
+
+// SetRTTStats supplies the connection's RTT statistics, from which the
+// retention of a previous key phase's receive keys is computed (3 × PTO,
+// RFC 9001 §6.1) — the same source upstream's updatableAEAD uses. Call it
+// right after construction; a nil argument restores the no-measurement
+// estimate.
+func (g *GMCryptoSetup) SetRTTStats(rttStats *utils.RTTStats) {
+	g.stateMutex.Lock()
+	defer g.stateMutex.Unlock()
+	g.rttStats = rttStats
+	if g.oneRTTAEAD != nil {
+		g.oneRTTAEAD.rttStats = rttStats
+	}
 }
 
 // initInitialKeys builds the Initial-level sealer/opener from the keys the
@@ -275,18 +310,28 @@ func (g *GMCryptoSetup) parseRestoredParams() (*wire.TransportParameters, bool) 
 // non-QUIC issuer) fail closed: 0-RTT under unknown historical limits is not
 // admissible.
 func (g *GMCryptoSetup) savedParamsValidFor0RTT() bool {
-	saved := g.serverHs.ResumptionAppData()
+	return savedParamsAdmit0RTT(g.ourParams, g.serverHs.ResumptionAppData(), g.logger)
+}
+
+// savedParamsAdmit0RTT is savedParamsValidFor0RTT without the receiver, so the
+// same gate can run inside the EarlyDataAcceptor wrapper that
+// NewGMCryptoSetupServer installs. A server that has no transport parameters
+// has nothing to check and admits.
+func savedParamsAdmit0RTT(ours *wire.TransportParameters, saved []byte, logger utils.Logger) bool {
+	if ours == nil {
+		return true
+	}
 	if len(saved) == 0 {
-		g.logger.Debugf("GM 0-RTT: ticket carries no saved transport parameters, rejecting 0-RTT")
+		logger.Debugf("GM 0-RTT: ticket carries no saved transport parameters, rejecting 0-RTT")
 		return false
 	}
 	var savedTP wire.TransportParameters
 	if err := savedTP.Unmarshal(saved, protocol.PerspectiveServer); err != nil {
-		g.logger.Debugf("GM 0-RTT: saved transport parameters do not parse, rejecting 0-RTT: %v", err)
+		logger.Debugf("GM 0-RTT: saved transport parameters do not parse, rejecting 0-RTT: %v", err)
 		return false
 	}
-	if !g.ourParams.ValidFor0RTT(&savedTP) {
-		g.logger.Debugf("GM 0-RTT: transport parameters changed since the ticket was issued, rejecting 0-RTT")
+	if !ours.ValidFor0RTT(&savedTP) {
+		logger.Debugf("GM 0-RTT: transport parameters changed since the ticket was issued, rejecting 0-RTT")
 		return false
 	}
 	return true
@@ -576,6 +621,7 @@ func (g *GMCryptoSetup) install1RTTKeys(secrets tls13gm.HandshakeSecrets) error 
 		return err
 	}
 	g.oneRTTAEAD = aead
+	aead.rttStats = g.rttStats
 	if g.perspective == protocol.PerspectiveClient {
 		g.enqueue(Event{Kind: EventReceived1RTTReadKeys})
 	}
@@ -584,9 +630,14 @@ func (g *GMCryptoSetup) install1RTTKeys(secrets tls13gm.HandshakeSecrets) error 
 
 // emitPeerTransportParameters unmarshals the peer's QUIC transport parameters
 // (carried in the ClientHello/EncryptedExtensions) and surfaces them.
+//
+// Absent parameters fail the handshake: RFC 9001 §7.4 has the endpoint treat
+// them as a TRANSPORT_PARAMETER_ERROR. The handshake used to complete without
+// them, and the connection then dereferenced its nil peer parameters as soon
+// as the application opened a stream.
 func (g *GMCryptoSetup) emitPeerTransportParameters(raw []byte) error {
 	if len(raw) == 0 {
-		return nil
+		return &qerr.TransportError{ErrorCode: qerr.TransportParameterError, ErrorMessage: "missing transport parameters"}
 	}
 	// Client side: retain the server's marshaled parameters so the harvested
 	// ticket callback can hand them to the application (0-RTT restore input).

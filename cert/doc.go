@@ -12,8 +12,10 @@
 //   - Verification (VerifyCertificate, VerifyDualCertificate)
 //   - Pool management (NewPool, Pool.AddCert, Pool.AppendCertsFromPEM)
 //   - Loading from PEM/file (LoadKeyPairPEM, LoadDualCertificatePEM, etc.)
-//   - Standard/TLS config building (BuildClientTLSConfig, BuildServerTLSConfig,
-//     BuildTLCPConfig)
+//   - Standard/TLS config building (BuildClientTLSConfig, BuildServerTLSConfig)
+//
+// TLCP configuration building lives in the separate cert/tlcp package, so that
+// importing cert does not link the (experimental) TLCP protocol stack.
 //
 // For private-key signing/decryption operations or certificate issuance, use
 // the smx509 package or the relevant crypto sub-package directly.

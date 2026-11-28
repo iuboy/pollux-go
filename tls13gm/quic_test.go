@@ -102,21 +102,21 @@ func TestHeaderProtectionMask_InvalidArgs(t *testing.T) {
 
 func TestDeriveQUICInitialSecret(t *testing.T) {
 	dcid := []byte{0x83, 0x94, 0xc8, 0xf0, 0x3e, 0x51, 0x57, 0x08}
-	secret, err := DeriveQUICInitialSecret(dcid)
+	secret, err := deriveQUICInitialSecret(dcid)
 	if err != nil {
-		t.Fatalf("DeriveQUICInitialSecret: %v", err)
+		t.Fatalf("deriveQUICInitialSecret: %v", err)
 	}
 	if len(secret) != sm3.Size {
 		t.Errorf("initial secret length: got %d, want %d", len(secret), sm3.Size)
 	}
-	secret2, _ := DeriveQUICInitialSecret(dcid)
+	secret2, _ := deriveQUICInitialSecret(dcid)
 	if !bytes.Equal(secret, secret2) {
 		t.Error("initial secret should be deterministic")
 	}
 }
 
 func TestDeriveQUICInitialSecret_EmptyDCID(t *testing.T) {
-	if _, err := DeriveQUICInitialSecret(nil); err == nil {
+	if _, err := deriveQUICInitialSecret(nil); err == nil {
 		t.Error("empty dcid should fail")
 	}
 }

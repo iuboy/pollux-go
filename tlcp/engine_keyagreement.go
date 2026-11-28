@@ -151,7 +151,12 @@ func tlcpECCProcessClientKeyExchange(decrypter crypto.Decrypter, ckePayload []by
 // Rejecting non-canonical encodings prevents ambiguous wire bytes that could
 // be used to bypass length-based checks downstream.
 func decodeSM2ASN1SequenceLength(ciphertext []byte) (int, error) {
-	// Caller guarantees len >= 2 and ciphertext[0] == 0x30 (SEQUENCE tag).
+	// The caller checks both conditions; re-checking keeps the parser safe for
+	// any future caller (a 1-byte input would otherwise panic on the index
+	// below — found by the fuzz seed corpus).
+	if len(ciphertext) < 2 || ciphertext[0] != 0x30 {
+		return 0, errors.New("tlcp: ciphertext is not an SM2 ASN.1 SEQUENCE")
+	}
 	switch b := ciphertext[1]; {
 	case b <= 0x7F: // short-form length
 		return 2 + int(b), nil

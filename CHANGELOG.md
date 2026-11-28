@@ -23,6 +23,302 @@ v0.61.0–v0.64.0（quic-go 跟随）标签已从仓库（本地与 GitHub）移
 - 目标版本号已被占用（打标/推送时发现重复）即视为冲突：rev 向后延续至下一
   个未占用值（`v0.1.2-x` → `v0.1.2-x+1` …），已发布版本号永不重用或覆盖。
 
+## [0.1.2-5] - 2026-11-19
+
+### Breaking — 2026-11 全面评审整改
+
+依据是 [全面分析](docs/review/2026-11-23-full-analysis.md) 与[整改方案](docs/review/2026-11-23-remediation-plan.md)。
+按版本策略，下面每一项都是不兼容变更，调用方随版本更新同步修正。
+
+- **`tls13gm` 导出面收缩**：99 个标识符不再导出，另有 3 个签名变化；包的顶层导出名由 139 个减到 44 个。
+  判据是「仓库之外有调用才算 API」。留给调用方的分三类：驱动握手器的类型和方法、`HandshakeSecrets`
+  里各级的包密钥与流量密钥、把流量密钥变成某种传输格式的密钥所需的函数——QUIC 用
+  `DeriveQUICPacketKeys` 等，TLS 记录层用 `DeriveTrafficKeys`；握手消息类型因为传输层要按类型路由
+  消息，也保持导出。密钥调度的各步、扩展编号、transcript 和消息编码，与 `crypto/tls` 一样是包内实现
+  细节。哪些收回、哪些保留，按同类项目（标准库 `crypto/tls`、uTLS、gotlcp、Tongsuo、rustls）的
+  公开接口逐类核对过。
+  - **75 个改为未导出，名字是原名的首字母小写**（如 `ClientHelloMsg`→`clientHelloMsg`、
+    `Transcript`→`transcript`）：
+    - 消息与扩展类型（10）：`Extension`、`CertificateEntry`、`CertificateMsg`、
+      `CertificateVerifyMsg`、`ClientHelloMsg`、`EncryptedExtensionsMsg`、
+      `FinishedMsg`、`NewSessionTicketMsg`、`ServerHelloMsg`、
+      `HandshakeMessage`。
+    - 扩展类型常量（11）：`ExtensionTypeALPN`、`ExtensionTypeCookie`、`ExtensionTypeEarlyData`、
+      `ExtensionTypeKeyShare`、`ExtensionTypePSKKeyExchangeModes`、`ExtensionTypePreSharedKey`、
+      `ExtensionTypeQUICTransportParams`、`ExtensionTypeServerName`、`ExtensionTypeSignatureAlgorithms`、
+      `ExtensionTypeSupportedGroups`、`ExtensionTypeSupportedVersions`。
+    - HKDF 标签常量（20）：`LabelClientAPTraffic`、`LabelClientHSTraffic`、`LabelClientEarlyTraffic`、
+      `LabelDerived`、`LabelExporterMaster`、`LabelExternalBinder`、
+      `LabelFinished`、`LabelIV`、`LabelKey`、
+      `LabelQUICClientIn`、`LabelQUICHP`、`LabelQUICIV`、
+      `LabelQUICKU`、`LabelQUICKey`、`LabelQUICServerIn`、
+      `LabelResumption`、`LabelResumptionBinder`、`LabelResumptionMaster`、
+      `LabelServerAPTraffic`、`LabelServerHSTraffic`。
+    - 密钥调度与签名辅助函数（22）：`BuildCertificateVerifyInput`、`ComputeFinishedVerifyData`、`CurveSM2ECDHE`、
+      `DeriveEarlySecret`、`DeriveEarlyTrafficKeys`、`DeriveExporterMasterSecret`、
+      `DeriveFinishedKey`、`DeriveHandshakeSecret`、`DeriveMasterSecret`、
+      `DeriveQUICInitialSecret`、`DeriveResumptionMasterSecret`、`DeriveResumptionPSK`、
+      `DeriveSecret`、`GenerateCurveSM2KeyPair`、`HKDFExpandLabel`、
+      `MarshalHandshakeMessage`、`NewCCMAEAD`、`NewTranscript`、
+      `SignCertificateVerify`、`SignSM2SM3`、`VerifyCertificateVerify`、
+      `VerifySM2SM3`。
+    - 其他常量与类型（12）：`ClientCertificateVerifyContext`、`CurveSM2`、`CurveSM2KeySize`、
+      `MaxHandshakeMessageLen`、`ProtocolVersion`、`PskIdentity`、
+      `SM2IDCertificateVerify`、`SM2IDTLS13KeyExchange`、`ServerCertificateVerifyContext`、
+      `Transcript`、`VersionTLS12`、`VersionTLS13`。
+  - **3 个改为未导出并换了名字**：`CCMAEAD`→`ccmAEAD`、`PSKKeyExchangeModeDHEKE`→`pskKeyExchangeModeDHEKE`、
+    `PSKKeyExchangeModeKE`→`pskKeyExchangeModeKE`。
+  - **21 个直接删除**（仓库内外都没有引用）：告警常量 `AlertLevelWarning`、`AlertLevelFatal`、`AlertCloseNotify`、
+      `AlertUnexpectedMessage`、`AlertBadRecordMAC`、`AlertHandshakeFailure`、
+      `AlertBadCertificate`、`AlertUnsupportedCertificate`、`AlertInternalError`、
+      `AlertUserCanceled`、`AlertMissingExtension`、`AlertUnsupportedExtension`、
+      `AlertUnrecognizedName`、`AlertBadCertificateStatus`、`AlertUnknownPSKIdentity`、
+      `AlertCertificateRequired`、`AlertNoApplicationProtocol`（引擎以 Go error 报告失败，从不产生 TLS 告警记录）；
+      以及 `LabelEarlyExporterMaster`、`LabelTrafficUpdate`、`SigSchemeName`、`ParseNewSessionTicketBody`。
+  - **签名变化的 3 个**：
+    - `ServerConfig.EarlyDataAcceptor`：`func(psk []byte, realAge time.Duration) bool` →
+      `func(psk, appData []byte, realAge time.Duration) bool`。新增的 `appData` 是票据里保存的、上次连接的
+      应用数据（QUIC 传输参数），供 0-RTT 防重放策略使用。
+    - `EncryptSessionTicketWithData`：末尾增加参数 `binding TicketBinding`（`ServerName`、`ALPN`）。
+    - `DecryptSessionTicketWithData`：返回值由 `(psk, ageAdd, appData, err)` 变为
+      `(psk, appData, ageAdd, TicketBinding, err)`。
+  - 仍然导出：`ClientConfig`/`ServerConfig`/`HandshakeSecrets`/`QUICPacketKeys`/`TrafficKeys`/
+    `TicketBinding`/`ResumptionPSKMode` 与两个握手器的配置构造和方法；`NewAEAD`/`AEAD`、`DeriveTrafficKeys`、
+    `DeriveQUICInitialSecrets`、`DeriveQUICPacketKeys`、`QUICKeyUpdate`、`HeaderProtectionMask`、
+    `ReadHandshakeMessage`、`SuiteName`、`ZeroBytes`，以及 `EncryptSessionTicket`/
+    `EncryptSessionTicketWithData`/`DecryptSessionTicket`/`DecryptSessionTicketWithData`；常量
+    `TLS_SM4_GCM_SM3`、`TLS_SM4_CCM_SM3`、`SM2SigSM3`、`QUICHeaderSampleLen`、`SessionTicketKeyLen`
+    与全部 11 个 `HandshakeType*`。
+- **`cert.BuildTLCPConfig` 与 `cert.TLCPProxyOptions` 删除**：迁到新子包 `cert/tlcp`
+  （`certtlcp.Options`、`certtlcp.BuildConfig`），`cert` 不再依赖 `tlcp`。字段一一对应，只是
+  `Options` 没有不起作用的 `MinVersion`。
+
+      // 之前
+      cert.BuildTLCPConfig(cert.TLCPProxyOptions{Certificates: dual, SignRoots: roots, ...})
+      // 之后
+      certtlcp.BuildConfig(certtlcp.Options{Certificates: dual, SignRoots: roots, ...})
+
+- **`tlcp.Config.MinVersion` 与 `MaxVersion` 删除**：TLCP 1.1 是唯一版本，这两个字段从不参与任何判断。
+- **补审（T40）引入的行为变化**：每一项的来龙去脉在下方 Fixed 里，这里按调用方逐条列出需要跟着
+  改的地方。
+  - **私钥文件权限**：`cert.LoadKeyPairFiles`/`cert.LoadDualCertificateFiles`、
+    `https.ServerOptions.LoadTLSCertificate`/`LoadTLCPCertificates`、`tlcp.LoadDualCertPair` 拒绝对组或
+    其他用户有权限位的私钥文件（`chmod 600`）。以别的方式管理权限的部署改用对应的 PEM 版加载器。
+  - **https 客户端重定向**：`https.NewClient` 返回的客户端不再跟随离开 `https` 的重定向；需要跟随的设
+    `ClientOptions.AllowPlaintextRedirect = true`。
+  - **mTLS 配置**：`cert.BuildServerTLSConfig` 在要求校验客户端证书而没有 `ClientCAs` 时返回错误。
+  - **SSH 证书签发**：Key ID 含控制字符、双向控制或零宽字符，或超过 256 字节，签发被拒；带 critical
+    option（含 `source-address`）的主机证书签发被拒。把审批接口请求体里的 `KeyID` 原样传给签发器的
+    调用方，需要先做校验或向前端返回错误。
+  - **SSH 证书验证**：带 `source-address` 的用户证书现在能通过 `ValidateCertificate`（此前被拒）。
+  - **tlcp 会话恢复**：恢复只在应用协议与创建时一致时发生；服务端遇到不一致改走全握手，客户端遇到
+    「回显了会话却换了协议」中止连接。`RequireAnyClientCert` 只恢复带客户端身份的会话。
+  - **tls13gm**：`pre_shared_key` 超过 16 个身份的提议整体退回完整握手；`HandleClientHello` 一旦失败
+    即终态；`SendEndOfEarlyData` 只能在 `HandleServerFinished` 与 `ClientFinished` 之间调用；
+    `ClientFinished` 重复调用返回同一条消息；HelloRetryRequest 的内容被校验。
+  - **crl**：配置了 `NumberSource` 的生成器拒绝显式 `GenerateOptions.Number`。
+  - **空 PSK 票据**：`EncryptSessionTicket`/`EncryptSessionTicketWithData` 对空 PSK 返回错误。
+- **`keycrypt` 的口令下限**（裁决事项 D9，2026-11-28）：`keycrypt.MarshalEncryptedPrivateKey` 拒绝短于
+  `keycrypt.MinPasswordLength`（12，按 UTF-8 字节计）的口令，返回 `keycrypt.ErrPasswordTooShort`；空口令
+  仍返回 `ErrPasswordRequired`。此前只要求非空，单字符口令就能加密 CA 私钥，60 万次 PBKDF2 迭代失去意义。
+  只约束加密：`LoadEncryptedPrivateKey` 照常加载升级前用短口令写出的文件，升级不会把现有 CA 密钥锁在
+  外面。**行为变化**：用短口令（或短 PIN）生成新密钥的调用方升级后开始报错——读配置时用
+  `keycrypt.MinPasswordLength` 提前校验并给出明确提示；既有短口令密钥加载后用新口令重新落盘。
+
+### Fixed — 安全修复
+
+- **[P1] GM 验证路径上，带 host bits 的 IP 名称约束被跳过**：CA 以 `10.200.200.200/8` 这种「地址带了主机位」
+  的写法排除一个网段时，gmsm 的 `smx509` 不做归一化，约束形同虚设，叶子证书的 IP SAN 照常通过；Go 1.26.11
+  的标准库 `crypto/x509` 同样如此（1.27.4 已修）。现在只要受信链（根或中间 CA）上出现本库无法强制执行的
+  名称约束，验证就直接失败：`smx509.Verify`（TLCP、`https`、`tls13gm` 的实际入口）返回
+  `smx509.ErrUnsupportedNameConstraint`，`cert.VerifyCertificate` 同样。两条验证路径都覆盖。这是本地护栏，
+  不依赖上游修复。**行为变化**：PKI 里确有这类编码的部署，升级后验证会从「放行」变成「拒绝」——
+  正确做法是让 CA 用规范的网段地址重签。
+- **隐式 pinning**：`tls13gm.ClientConfig` 里 `Roots == nil` 而设置了 `VerifyPeerCertificate` 时，原先跳过
+  整条 PKI 验证、回调成为唯一信任决策；按 `crypto/tls` 的习惯只设回调，结果是什么证书都接受。现在
+  `VerifyPeerCertificate` 始终只是追加检查。要固定证书，按 `crypto/tls` 的写法：`InsecureSkipVerify` 加一个
+  fail-closed 的回调；设置了回调而 `Roots == nil`（且未设 `InsecureSkipVerify`）时构造器直接报错。
+- **链上签名算法不受协商集合约束**：客户端只声明 `sm2sigsm3`，纯 P-256 证书链却通过了证书处理（最终在
+  CertificateVerify 失败，不存在认证绕过）。现在对端证书链上的每一张证书都必须以 SM2-with-SM3 签名
+  （RFC 8998 唯一定义的链签名算法），否则握手失败。新增 `smx509.IsSM2WithSM3Signed`。
+- **恢复会话不校验 SNI/ALPN 一致性**：票据里原先没有 SNI 与 ALPN，共享票据密钥的多个虚拟主机之间票据可以
+  通用。票据现在绑定签发时的 `ServerName` 与 ALPN（`TicketBinding`），不一致时拒绝该 PSK、退回完整握手
+  （RFC 8446 §4.6.1、RFC 9001 §8.1）。ClientHello 现在携带 `server_name` 扩展；新增
+  `(*ServerHandshaker).ServerName()`。**票据格式升到 v0x05，旧票据全部失效**——客户端遇到退回完整握手，
+  只影响升级后的第一次重连。
+- **0-RTT 准入顺序**：票据保存的传输参数现在在防重放登记之前校验。原先顺序相反，0-RTT 因参数变化被拒时
+  票据已被记成「用过」，同一张票此后连普通恢复都做不了。
+- **服务端对不可用的 PSK 中止握手**：客户端提供了 PSK 而服务端没有配置票据密钥时，原先直接中止；现在
+  退回完整握手（RFC 8446 §4.2.11）。**多身份 PSK 现在被逐个尝试**（RFC 8446 §4.2.11 的选择循环）：解不开
+  的身份跳过，第一个可解、绑定（SNI/ALPN）一致且 binder 校验通过的身份被选中，`selected_identity` 回传
+  真实索引；已知票据（可解密）的 binder 不匹配则中止——未知身份忽略、已知 PSK 伪造中止。另补上一条
+  RFC 的 MUST：`pre_shared_key` 不是 ClientHello 的最后一个扩展时拒绝握手。
+- **握手消息大小上限是 16 MiB**（线宽上限）：改为与 `crypto/tls` 相同——普通消息 64 KiB，Certificate 消息
+  256 KiB，按声明长度在缓冲正文之前拒绝。
+- **防重放缓存每次 `Check` 都是 O(n)**：`quicgm` 的惰性淘汰每次扫描整张过期表，百万条目时每次 Check 在
+  全局锁内遍历一百万个 key。改为过期堆。基准（一次 Check，缓存里存活 4 千 / 6.5 万 / 26 万条记录）：
+  旧实现随条目数线性增长，约 24.5µs / 361µs / 2.1ms；新实现约 0.14µs / 0.20µs / 0.37µs。
+- **会话票据密钥轮换在多副本下失效**：`quicgm` 用共享种子初始化，轮换后却换成各进程独立的随机密钥，一个
+  轮换周期（1 小时）后副本之间的票据互不可解；种子还直接当作密钥使用。现在密钥由种子和墙钟纪元经
+  HKDF-SM3 派生（`HKDF(seed, "pollux-go/quicgm/ticket-key/" || epoch)`），所有副本在任一时刻持有相同的
+  密钥序列，并保留 3 个纪元（覆盖 2 小时的票据寿命）。**行为变化**：升级前签发的票据不可解，客户端退回
+  完整握手一次。
+- **quic-go fork：对端缺失 QUIC 传输参数时握手照常完成**：连接的对端参数保持为 nil，应用一开流就在
+  `newFlowController` 触发 nil 解引用。现在两端都以 `TRANSPORT_PARAMETER_ERROR` 使握手失败
+  （RFC 9001 §7.4）。
+- **quic-go fork：上一阶段密钥固定保留 3 秒**：改为按连接的 RTT 统计取 3×PTO（RFC 9001 §6.1），与上游
+  一致。原先在 PTO 超过 333ms 的链路上会过早丢弃旧密钥，迟到的包无法解密。
+- **tlcp：一条空应用数据记录就被当成对端关闭**：`Read` 把空记录写进空缓冲区后直接返回，`bytes.Buffer`
+  对空缓冲区报 `io.EOF`。OpenSSL/Tongsuo 在握手后的第一次应用数据写之前总会发一条空记录（empty record
+  prefix），所以与 Tongsuo 的应用数据此前两个方向都不通。现在 `Read` 跳过空记录，连续空记录上限 32
+  （同 OpenSSL 的 `MAX_EMPTY_RECORDS`）。修复后与 Tongsuo 的回显往返双向 × 4 套件通过。
+- **crl：并发生成会把刚吊销的证书从对外的 CRL 里弄丢**：序号在回源取吊销列表之后才分配，「取列表 →
+  取序号 → 签名 → 发布」并发时会交错，最后发布的可能是序号更小、列表更旧的那一张，并且一直挂到下一次
+  刷新（有效期是刷新间隔的两倍，这张漏撤销的 CRL 始终在有效期内）。吊销钩子与定时刷新经 fanout 接在
+  同一个生成器上，并发调用是常态路径。现在一次生成整体串行化。
+- **crl：显式 CRL 序号绕过持久序号源**：显式序号只对照本进程的计数器校验，重启后计数器归零，一个过期的
+  显式序号就能签出编号回退的 CRL。**行为变化**：配置了 `NumberSource` 的生成器现在拒绝显式
+  `GenerateOptions.Number`（非零值），只接受自动取号。
+- **sshca：CA 自己签出的带 `source-address` 的用户证书过不了自己的验证**：`ValidateCertificate` 给
+  `CertChecker.CheckCert` 的支持列表漏了 `source-address`，而签发端允许它——`force-command` +
+  `source-address` 的证书同样被拒。现在列入支持列表，值仍由原有的校验把关（x/crypto 自己的服务端
+  认证路径也是这么做的）。
+- **sshca：host 签名器会签出带 critical option 的主机证书**：`SignHostCertificate` 带上
+  `Permissions.SourceAddresses` 或 `CriticalOptions` 时原样写入，而验证端与 sshd 都拒绝这种证书。现在
+  host 证书在签发端拒绝任何 critical option。**行为变化**。
+- **sshca：Key ID 完全不校验**：换行、ESC 序列、64 KiB 的 ID 都能入证。OpenSSH 每次成功认证都把 Key ID
+  原样写进 auth.log，签发方的审计日志也记录它。新增 `ValidateKeyID`：非空、不超过 256 字节、合法 UTF-8、
+  不含控制字符/行分隔符/双向控制/零宽字符；可见的 Unicode 照常放行。**行为变化**。
+- **`big.Int` 里的私钥标量从未被真正擦除**：`D.SetInt64(0)` 只是把字切片截断到长度 0，底层
+  数组里的标量原样留在内存中——`jwt`、`tls13gm`、`sm2`、`kmc` 各处的「清零」都是这样写的，
+  `memsecure` 的文档也是这么建议的（`ZeroBytes(D.Bytes())` 擦的同样是副本）。新增
+  `memsecure.ZeroInt`：经 `Bits()` 取到同一个底层数组，覆写容量内的每一个字再把 Int 归零；上述各处
+  改用它。gmsm 的 `sm2.PrivateKey` 签名时缓存的 `(d+1)⁻¹ mod n` 仍够不着，已在内存管理文档注明。
+- **https 混合监听把服务端的读期限清零了**：`HybridListener` 的握手发生在第一次 `Read` 里，成功后
+  `SetDeadline(time.Time{})` 清掉的是 `http.Server` 在握手**之前**设好的读期限（`ReadHeaderTimeout`）。
+  结果每个连接的第一个请求不受任何超时约束：完成握手后什么都不发的客户端可以无限期占着连接——
+  实测 `ReadHeaderTimeout=1.5s` 下，标准 `crypto/tls` 监听器 1.5 秒关闭停滞连接，混合监听器 6 秒后
+  仍然开着。现在握手期限只在没有更早的调用方期限时生效、从不放宽调用方的期限，握手后原样恢复。
+- **https 客户端默认跟随离开 `https` 的重定向**：重定向到明文 `http` 时请求头（调用方加的 API key 之类）
+  以明文重发——标准库 `net/http` 的默认行为，`NewClient` 原样继承。现在默认拒绝；需要跟随的设
+  `ClientOptions.AllowPlaintextRedirect`。**行为变化**。
+- **cert 加载不了标准密钥对**：`LoadKeyPairPEM` 只调 SM2 的私钥解析器，一对普通的 P-256/RSA/Ed25519
+  密钥报 "key is not SM2"，尽管包文档说它同时是标准 X.509 的门面，`BuildClient/ServerTLSConfig` 吃的
+  正是标准密钥对。现在非 SM2 密钥交给 `tls.X509KeyPair`。
+- **私钥文件权限从不检查**：`cert.LoadKeyPairFiles`/`LoadDualCertificateFiles`、
+  `https.ServerOptions.LoadTLSCertificate`/`LoadTLCPCertificates`、`tlcp.LoadDualCertPair` 对人人可读的
+  私钥文件照常加载。现在私钥文件对组或其他用户有任何权限位（读/写/执行，同 OpenSSH 的规则）即拒绝，
+  返回 `cert.ErrInsecureKeyPermissions`；规则只有一份实现（`internal/keyfile`），符号链接按它指向的文件算，
+  Windows 上跳过。部署若以别的方式管理权限（如 Kubernetes secret 卷默认以 0644 挂载），自己读文件后
+  用 PEM 版加载器。**行为变化**。
+- **`cert.BuildServerTLSConfig` 对无法工作的 mTLS 配置构造成功**：要求校验客户端证书
+  （`VerifyClientCertIfGiven`/`RequireAndVerifyClientCert`）却没给 `ClientCAs` 时，此前要到握手时才以一条
+  不透明的错误拒绝所有客户端；现在构造期报错，与 `tlcp` 包一致。**行为变化**。
+- **sm2 点编码函数对非 SM2 曲线上的密钥 panic**：`CompressPublicKey`/`MarshalUncompressed` 把点连同 SM2
+  曲线交给 `crypto/elliptic`，后者对不在曲线上的点直接 panic——标准 P-256 与 SM2 P-256 极易混用，而
+  panic 发生在握手时而不是配置密钥时。现在对不在 SM2 曲线上的点返回 nil（与 nil 入参的既有约定一致）。
+- **sm2 解析不了 SEC1 编码的 SM2 私钥**：`ParsePrivateKeyFromPEM` 文档说支持 "EC PRIVATE KEY"，但那个分支
+  只走标准库，标准库不认识 SM2 的曲线 OID，结果报 "no key found in PEM data"。旧版 OpenSSL 与不少
+  国密工具的默认输出就是这个格式。现在先走 gmsm 的解析器。
+- **tlcp 恢复的会话没有绑定应用协议**：会话里不记录 ALPN，服务端恢复时重新协商并可能选出另一个协议，
+  客户端也不比较（RFC 7301 §3.6：恢复的会话保持创建时的协议）。现在两端都绑定：服务端只在选择一致
+  时恢复，否则走全握手；客户端遇到「回显了会话 ID 却报了另一个协议」中止；客户端也不再提议其协议已
+  不在当前配置列表里的会话。另：`RequireAnyClientCert` 模式此前完全跳过「会话是否带客户端身份」的
+  检查，现在只恢复带身份的会话。
+- **tls13gm 握手状态机的八处收口**（由一轮结构化变异探测逐条实测）：
+  - `SendEndOfEarlyData` 没有位置约束：服务器 Finished 之前调用会破坏那一侧的验签，`ClientFinished`
+    之后调用会静默改变恢复主密钥（下一次恢复 binder 失败）。现在只允许在两者之间，其余位置报错；文档
+    此前给的调用位置本身就是错的。
+  - 服务端 `HandleClientHello` 在 ClientHello 进入 transcript 之后失败（binder 校验失败、`pre_shared_key`
+    不是最后一个扩展等），phase 不变，接着调 `ServerFlight()` 仍然成功。现在失败即终态。
+  - 服务端不回显客户端的 `legacy_session_id`（恒为空）。RFC 8446 §4.1.3 要求 MUST 回显，`crypto/tls`
+    的客户端会以 "server did not echo the legacy session id" 中止。现在原样回显。
+  - 空 PSK：`EncryptSessionTicket` 接受空 PSK，解析端也接受，服务端据此恢复并派生 0-RTT 密钥——空 PSK
+    的早期密钥只取决于公开数据，代码里「非 nil 即可」的防护对空切片无效。现在签发、解析、恢复三处
+    都拒绝。
+  - 客户端不校验 HelloRetryRequest 的内容：要求一个客户端没提供的组、既无 key_share 又无 cookie 的
+    HRR 都被接受；消息之后的尾随字节被吸进 transcript。现在按 RFC 8446 §4.1.4 校验。
+  - `ClientFinished` 可以重复调用并返回另一条消息（对着已含第一条 Finished 的 transcript 重算），
+    恢复主密钥就此与服务端对不上。现在重复调用返回同一条。
+  - `HandleCertificate` 是唯一不校验消息类型的分步处理器。现在校验。
+  - 多身份 PSK 的成本：每个身份对每把票据密钥做一次 AEAD 解密，塞满 64 KiB 的 ClientHello
+    （1257 个身份、2 把密钥）实测约 2ms，是不带 PSK 时的约 20 倍。超过 16 个身份的提议整体退回完整握手。
+- **quicgm `DecodePacketNumber` 对超出窗口的截断值不封闭**：fuzz 实测 `(15, 531, n=1)` 返回 275，落在
+  期望值 16 的半窗之外。真实报文里截断值取自恰好 n 个字节，不会被触发；现在先按窗口取掩码。
+
+### Added
+
+- `cert/tlcp`（新子包）：`certtlcp.Options` + `certtlcp.BuildConfig`，见上。
+- `smx509.ErrUnsupportedNameConstraint`、`smx509.CheckNameConstraintSupport`、`smx509.IsSM2WithSM3Signed`。
+- `tls13gm.TicketBinding`、`(*tls13gm.ServerHandshaker).ServerName`。
+- `tls13gm.HandshakeSecrets.ClientEarlyTrafficSecret`：0-RTT 的原始流量密钥（client_early_traffic_secret），
+  与 0-RTT 包密钥同时给出。TLS 记录层的用法是 `DeriveTrafficKeys` 加 `NewAEAD`，与握手级、应用级流量密钥
+  的用法一致；此前的互通测试要自己重算密钥调度才能得到它。**行为变化**：这个密钥现在保留到
+  `DiscardEarlyKeys`（与 0-RTT 包密钥同期清零），此前握手器派生出包密钥后立即清零、不对外保留。
+- `(*tls13gm.ClientHandshaker).SendEndOfEarlyData`：TLS 记录层做 0-RTT 时，在服务器 Finished 之后发送
+  EndOfEarlyData（RFC 8446 §4.2.10）并把消息记入 transcript（客户端 Finished 必须覆盖它，位置在两个
+  Finished 之间）。QUIC 传输不携带 EOE（RFC 9001 §8.3），引擎此前没有任何客户端 EOE 支持，TLS 记录层
+  无法与标准服务端完成 0-RTT——Tongsuo 互通实测：缺 EOE 时服务端在 early-data 阶段报 bad record mac
+  后中止。仅被接受了 early_data 的握手接受；重复调用报错。
+- **恢复 PSK 的派生 label 可以配置**（`ClientConfig.ResumptionPSKMode`、`ServerConfig.ResumptionPSKMode`）。
+  默认值 `ResumptionPSKTongsuo` 保持原有行为——用 Tongsuo/BabaSSL 的 `"resumption"`，不是 RFC 8446 的
+  `"res psk"`。要与遵循 RFC 的其他 RFC 8998 实现恢复会话，两端都设为 `ResumptionPSKRFC8446`；两端不一致时
+  表现为 binder 校验失败。
+- **Fuzz 目标 16 个**：`tls13gm`（握手消息、ClientHello 扩展、服务端处理 ClientHello 全路径、票据解密与
+  明文解析）、`tlcp`（握手消息、CBC/GCM 记录解密、padding、SM2 密文长度）、`quicgm`（varint、包号重建、
+  长短包头、CRYPTO 帧、头部保护）。`go test` 以种子语料运行；夜间工作流 `.github/workflows/fuzz.yml`
+  对每个目标做 60 秒真实 fuzz。
+- `sshca.ValidateKeyID`、`sshca.MaxKeyIDLength`（256）：证书 Key ID 的签发边界校验——OpenSSH 每次成功
+  认证都把 Key ID 原样写进 auth.log，此前换行、ESC 序列、64 KiB 的 ID 都能入证。可见的 Unicode 照常
+  放行，拒绝控制字符、行分隔符、双向控制与零宽字符。**行为变化**。
+- `https.ClientOptions.AllowPlaintextRedirect`：允许跟随离开 `https` 的重定向（默认拒绝，见上）。
+- `cert.ErrInsecureKeyPermissions`：私钥文件对组或其他用户可访问时文件加载器返回的错误
+  （`errors.Is` 匹配）。
+- `internal/keyfile`：私钥文件权限规则的唯一实现，`cert`、`https`、`tlcp` 的文件加载器共用。
+- `keycrypt.MinPasswordLength`、`keycrypt.ErrPasswordTooShort`：加密口令的下限（12 字节）与低于下限时
+  返回的错误，见 Breaking。
+- [SECURITY.md](SECURITY.md)：私密漏洞上报渠道与响应目标。
+- CI：`go mod tidy -diff`（根模块与 `quic-go/` 各查一次）；quic-go fork 的测试在 CI 上以 `-race` 运行
+  （此前只在本地跑）；PR 上的 API diff（只报告不阻断，输出即破坏性变更清单的来源）；每周一次
+  govulncheck；Dependabot（Go 依赖与 GitHub Actions）；所有 Action 钉到提交 SHA。
+
+### Changed
+- **`jwt` 包文档写明声明校验的三处宽松行为**（裁决事项 D10，2026-11-28；行为不变，保持 golang-jwt 默认）：
+  带引号的数字时间戳被接受；`iat` 被解码但不与当前时间比较；载荷里重复的成员名按 `encoding/json` 取
+  最后一个。三处都利用不了——没有签名密钥造不出这样的令牌；需要严格语义的部署自行预检载荷。新增
+  测试对三个签名族逐一钉住这三处行为。
+- **Go 指令基线 1.26.10 → 1.26.11**：GO-2026-6859（net/http）在 1.26.11 修复，govulncheck 以 go 指令为
+  工具链基线。`quic-go/` 的 go 指令同步。
+- **依赖升级**：gmsm v0.45.2 → v0.45.4、x/crypto v0.58.0 → v0.59.0、x/net v0.62.0 → v0.63.0
+  （x/sys、x/term 随升）。
+- **CI 工具钉版本并修正 gosec 的调用**：gosec v2.30.0 起对无法按路径解析的参数只打印 Skipping 并以 0
+  退出——此前喂给它的是 import path，实际扫描 0 个文件而步骤保持绿色。现在喂目录，并断言 `Files:` 不为 0。
+  golangci-lint v2.13.2 → v2.15.0（v2.13.2 在 Go 1.27 下无法工作，v2.15.0 在 1.26 与 1.27 下都是 0 告警）；
+  staticcheck 钉 `2026.2.2`，govulncheck 钉 `v1.10.0`。
+- **`TLS_SM4_CCM_SM3` 的文档写明它只是登记的标识符**：握手引擎只协商 `TLS_SM4_GCM_SM3`，只提供或只选择
+  CCM 的一端会被拒绝（新增双向测试）。此前 `tls13gm` 和 `tls` 的文档把两个套件并列为已支持。
+  `tls13gm` 的包文档同时列出了留给调用方的三类接口，以及不导出密钥调度各步的理由。
+- **`smx509.Verify` 按叶子选择验证后端**：SM2 公钥且以 SM2-with-SM3 签名的叶子直接走 gmsm——标准库验不了
+  这个签名，此前的尝试必然失败，只是多建一次链；其余链仍是先标准库、失败后 SM2 叶子回退 gmsm。
+  哪些链能通过验证没有变化。
+- **文档与实现脱节修正**：README（能力矩阵补 `aes`/`kdf`/`pwHash`/`jwt`/`jwks`/`cert/tlcp`、包结构、
+  显式固定版本号、安全状态）；CONTRIBUTING（已知待办、API diff job、tag 安全）；`quic-go/PATCHES.md`
+  （表头版本、补丁表、升级流程）；架构文档与根 `doc.go`。`keycrypt` 注明 PBES2 的 AES-256-GCM 方案不在
+  RFC 8018 内、OpenSSL 既不能读也不能写（4.1.0 实测），互通范围限于 gmsm 系工具；`kmc.LocalKMC` 注明它
+  返回明文私钥、仅限开发；`jwt` 注明导入该包即向 golang-jwt 的进程级注册表登记 `SM2SM3`。
+- **互通矩阵新增 TLCP 章节**：与 Tongsuo 8.5.0 的 NTLS 互通验证通过——握手与应用数据回显，双向 × 4
+  国密套件（SM2-with-SM3 SKE 签名、ECC CKE、ECDHE 强制客户端双证、密钥块与 Finished 全部字节级一致）。
+  TLCP 仍保持「实验」定位（待第三方安全审计）。文档同步注明 Tongsuo CLI 的 NTLS 旗标约定
+  （`-enable_ntls -ntls`、`-sign_cert` 槽位）——单独 `-ntls` 走通用状态机报 internal error 属旗标误用。
+- **pwHash：`DefaultPBKDF2SM3Params` 迭代 200000 → 600000**（安全审计 M-6 闭环——对齐 OWASP 2023 PBKDF2-HMAC-SHA-256 ≥600000 档；SM3 实测 600k 单次派生 ≈200ms，与 Argon2id 缺省档在线校验成本同量级）。**兼容性**：PHC 串自描述参数——旧 200k 哈希仍可验证；按旧参数加密的静态载体（如 wasat mgmt bundle 文件流）需以新参数重加密（消费方 wasat 同批修订）。
+
+## [0.1.2-4] - 2026-11-19
+
+### Added
+
+- **jwt：ES256 签发器（`NewES256`，RFC 7518 §3.4）**——ECDSA P-256 国际档非对称签发面，与 SM2SM3 同接口同语义（alg 混淆哨兵拒绝、exp 必填 + iss/aud 校验、sign-only / verify-only 半配置形态、Zeroize 尽力语义）；构造期按曲线参数拒绝非 P-256 键（含 SM2 曲线公钥与 P-384）。
+- **jwks 包（新）**：RFC 7517 JWK/JWKSet 构建面——标准 P-256 → `crv:"P-256"` / `alg:"ES256"`（RFC 7518 §6.2.1 形态）；SM2 → `crv:"SM2"` / `alg:"SM2SM3"`（**pollux-go 约定值**：JOSE 族无已发布 RFC 定义 SM2 的 JWK 曲线标识，本包为唯一登记点）；kid 恒为 RFC 7638 指纹（EC 必选成员 crv/kty/x/y 字典序规范 JSON 的 SHA-256，base64url 无填充）；密钥生成不在此包（keycrypt generators 既有职责）。
+
 ## [0.1.1-0] - 2026-11-07
 
 ### Changed

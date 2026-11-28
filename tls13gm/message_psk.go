@@ -11,13 +11,13 @@ import (
 // PSK key exchange modes (RFC 8446 §4.2.9). tls13gm uses psk_dhe_ke (PSK with
 // (EC)DHE) for forward secrecy; pure psk_ke is not exercised.
 const (
-	PSKKeyExchangeModeKE    uint8 = 0 // psk_ke: PSK-only key establishment
-	PSKKeyExchangeModeDHEKE uint8 = 1 // psk_dhe_ke: PSK with (EC)DHE
+	pskKeyExchangeModeKE    uint8 = 0 // psk_ke: PSK-only key establishment
+	pskKeyExchangeModeDHEKE uint8 = 1 // psk_dhe_ke: PSK with (EC)DHE
 )
 
-// PskIdentity is one entry of the pre_shared_key extension identities list:
+// pskIdentity is one entry of the pre_shared_key extension identities list:
 // the opaque ticket (the resumption PSK in tls13gm) plus its obfuscated age.
-type PskIdentity struct {
+type pskIdentity struct {
 	Identity            []byte
 	ObfuscatedTicketAge uint32
 }
@@ -27,7 +27,7 @@ type PskIdentity struct {
 // binder is prefixed by a 1-byte length; each identity by a 2-byte length and a
 // 4-byte obfuscated_ticket_age. Passing an empty/nil binders slice produces the
 // truncated form used to compute the binder (the binders list length is 0).
-func marshalPreSharedKeyExtension(identities []PskIdentity, binders [][]byte) ([]byte, error) {
+func marshalPreSharedKeyExtension(identities []pskIdentity, binders [][]byte) ([]byte, error) {
 	for _, id := range identities {
 		if len(id.Identity) > 0xFFFF {
 			return nil, fmt.Errorf("tls13gm: psk identity length %d exceeds 16 bits", len(id.Identity))
@@ -68,7 +68,7 @@ func marshalPreSharedKeyExtension(identities []PskIdentity, binders [][]byte) ([
 
 // parsePreSharedKeyExtension decodes the pre_shared_key extension value into
 // identities and binders.
-func parsePreSharedKeyExtension(data []byte) (identities []PskIdentity, binders [][]byte, err error) {
+func parsePreSharedKeyExtension(data []byte) (identities []pskIdentity, binders [][]byte, err error) {
 	if len(data) < 2 {
 		return nil, nil, errors.New("tls13gm: pre_shared_key identities length truncated")
 	}
@@ -87,7 +87,7 @@ func parsePreSharedKeyExtension(data []byte) (identities []PskIdentity, binders 
 		if p+l+4 > idEnd {
 			return nil, nil, errors.New("tls13gm: psk identity body truncated")
 		}
-		id := PskIdentity{Identity: append([]byte(nil), data[p:p+l]...)}
+		id := pskIdentity{Identity: append([]byte(nil), data[p:p+l]...)}
 		p += l
 		id.ObfuscatedTicketAge = uint32(data[p])<<24 | uint32(data[p+1])<<16 | uint32(data[p+2])<<8 | uint32(data[p+3])
 		p += 4
@@ -136,40 +136,40 @@ func parsePreSharedKeyExtension(data []byte) (identities []PskIdentity, binders 
 // where binderoffset points AT the binders_len field) and Go crypto/tls
 // bindersOffset. Re-encoding a shorter "identities-only" extension is WRONG: it
 // rewrites the ext_len byte and desyncs the transcript from the server.
-func pskBinderTranscript(ch *ClientHelloMsg, identities []PskIdentity) ([]byte, error) {
-	// Make the "exactly one identity" assumption from the doc comment an
-	// enforced contract. The placeholder binder vector below hardcodes a single
-	// binder and bindersField hardcodes the offset for one identity; a
-	// multi-identity input would silently violate RFC 8446 §4.2.11
-	// (len(binders) == len(identities)) and compute a wrong binder transcript.
-	if len(identities) != 1 {
-		return nil, fmt.Errorf("tls13gm: pskBinderTranscript requires exactly 1 identity (got %d); multi-identity PSK is unsupported", len(identities))
+func pskBinderTranscript(ch *clientHelloMsg, identities []pskIdentity) ([]byte, error) {
+	// Placeholder binders: one per identity, each of Hash.length — exactly the
+	// size the client's real binders occupy (RFC 8446 §4.2.11:
+	// len(binders) == len(identities)), so the cut below lands on the true
+	// truncation point regardless of how many identities were offered.
+	binders := make([][]byte, len(identities))
+	for i := range binders {
+		binders[i] = make([]byte, sm3.Size)
 	}
-	placeholder, err := marshalPreSharedKeyExtension(identities, [][]byte{make([]byte, sm3.Size)})
+	placeholder, err := marshalPreSharedKeyExtension(identities, binders)
 	if err != nil {
 		return nil, err
 	}
-	var exts []Extension
+	var exts []extension
 	hasPSK := false
 	for _, e := range ch.Extensions {
-		if e.Type == ExtensionTypePreSharedKey {
-			exts = append(exts, Extension{Type: ExtensionTypePreSharedKey, Data: placeholder})
+		if e.Type == extensionTypePreSharedKey {
+			exts = append(exts, extension{Type: extensionTypePreSharedKey, Data: placeholder})
 			hasPSK = true
 		} else {
 			exts = append(exts, e)
 		}
 	}
 	if !hasPSK {
-		exts = append(exts, Extension{Type: ExtensionTypePreSharedKey, Data: placeholder})
+		exts = append(exts, extension{Type: extensionTypePreSharedKey, Data: placeholder})
 	}
 	tmp := *ch
 	tmp.Extensions = exts
-	full, err := MarshalHandshakeMessage(&tmp)
+	full, err := marshalHandshakeMessage(&tmp)
 	if err != nil {
 		return nil, err
 	}
-	// binders field = binders_len(2) + binder_len(1) + binder(Hash.length)
-	const bindersField = 2 + 1 + sm3.Size
+	// binders field = binders_len(2) + Σ(binder_len(1) + binder(Hash.length))
+	bindersField := 2 + len(identities)*(1+sm3.Size)
 	if len(full) < bindersField {
 		return nil, fmt.Errorf("tls13gm: ClientHello too short (%d) for binder transcript", len(full))
 	}
@@ -189,9 +189,9 @@ func marshalPSKKeyExchangeModesExtension(modes []uint8) []byte {
 // pre_shared_key extension for a resumption PSK (RFC 8446 §4.2.11.2):
 //
 //	Early Secret    = HKDF-Extract(0, PSK)
-//	binder_key      = DeriveSecret(Early Secret, "res binder", "")
+//	binder_key      = Derive-Secret(Early Secret, "res binder", "")
 //	finished_key    = HKDF-Expand-Label(binder_key, "finished", "", Hash.length)
-//	binder          = HMAC(finished_key, Transcript-Hash(ClientHello_truncated))
+//	binder          = HMAC(finished_key, transcript-Hash(ClientHello_truncated))
 //
 // truncatedClientHello is the full handshake-message bytes (4-byte header +
 // body) of the ClientHello whose pre_shared_key extension carries ONLY the
@@ -199,18 +199,18 @@ func marshalPSKKeyExchangeModesExtension(modes []uint8) []byte {
 // ends at the identities vector — i.e. up to but not including the binders
 // field, per RFC 8446 §4.2.11 and the OpenSSL/Go crypto/tls wire convention.
 func computeResumptionBinder(psk, truncatedClientHello []byte) ([]byte, error) {
-	earlySecret, err := DeriveEarlySecret(psk)
+	earlySecret, err := deriveEarlySecret(psk)
 	if err != nil {
 		return nil, fmt.Errorf("tls13gm: derive early secret for binder: %w", err)
 	}
 	defer memsecure.ZeroBytes(earlySecret)
 	emptyHash := sm3.Sum(nil)
-	binderKey, err := DeriveSecret(earlySecret, LabelResumptionBinder, emptyHash[:])
+	binderKey, err := deriveSecret(earlySecret, labelResumptionBinder, emptyHash[:])
 	if err != nil {
 		return nil, fmt.Errorf("tls13gm: derive binder key: %w", err)
 	}
 	defer memsecure.ZeroBytes(binderKey)
-	finishedKey, err := HKDFExpandLabel(binderKey, LabelFinished, nil, sm3.Size)
+	finishedKey, err := hkdfExpandLabel(binderKey, labelFinished, nil, sm3.Size)
 	if err != nil {
 		return nil, fmt.Errorf("tls13gm: derive binder finished key: %w", err)
 	}

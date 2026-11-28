@@ -93,13 +93,13 @@ func TestBuildHKDFLabelWithContext(t *testing.T) {
 	}
 }
 
-// TestHKDFExpandLabelDeterminism verifies that HKDFExpandLabel with SM3 is
+// TestHKDFExpandLabelDeterminism verifies that hkdfExpandLabel with SM3 is
 // deterministic: same inputs always produce the same output, and the output
 // has the requested length.
 func TestHKDFExpandLabelDeterminism(t *testing.T) {
 	secret := make([]byte, 32) // all-zero 32-byte secret
 
-	out1, err := HKDFExpandLabel(secret, "key", nil, 16)
+	out1, err := hkdfExpandLabel(secret, "key", nil, 16)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -107,23 +107,23 @@ func TestHKDFExpandLabelDeterminism(t *testing.T) {
 		t.Fatalf("output length: got %d, want 16", len(out1))
 	}
 
-	out2, err := HKDFExpandLabel(secret, "key", nil, 16)
+	out2, err := hkdfExpandLabel(secret, "key", nil, 16)
 	if err != nil {
 		t.Fatal(err)
 	}
 
 	if !bytes.Equal(out1, out2) {
-		t.Fatalf("HKDFExpandLabel not deterministic:\n  first:  %x\n  second: %x", out1, out2)
+		t.Fatalf("hkdfExpandLabel not deterministic:\n  first:  %x\n  second: %x", out1, out2)
 	}
 }
 
-// TestHKDFExpandLabelLengths verifies that HKDFExpandLabel works for various
+// TestHKDFExpandLabelLengths verifies that hkdfExpandLabel works for various
 // output lengths and always returns exactly the requested number of bytes.
 func TestHKDFExpandLabelLengths(t *testing.T) {
 	secret := make([]byte, 32)
 
 	for _, length := range []int{1, 16, 32, 48, 64} {
-		out, err := HKDFExpandLabel(secret, "iv", nil, length)
+		out, err := hkdfExpandLabel(secret, "iv", nil, length)
 		if err != nil {
 			t.Fatalf("length=%d: %v", length, err)
 		}
@@ -133,13 +133,13 @@ func TestHKDFExpandLabelLengths(t *testing.T) {
 	}
 }
 
-// TestHKDFExpandLabelInvalidLength verifies that HKDFExpandLabel rejects
+// TestHKDFExpandLabelInvalidLength verifies that hkdfExpandLabel rejects
 // invalid length values.
 func TestHKDFExpandLabelInvalidLength(t *testing.T) {
 	secret := make([]byte, 32)
 
 	for _, length := range []int{0, -1, 65536} {
-		_, err := HKDFExpandLabel(secret, "key", nil, length)
+		_, err := hkdfExpandLabel(secret, "key", nil, length)
 		if err == nil {
 			t.Errorf("expected error for length=%d, got nil", length)
 		}
@@ -172,7 +172,7 @@ func TestKeyScheduleChain(t *testing.T) {
 
 	// derived secret for "derived" label with empty hash context
 	emptyHash := sm3.Sum(nil)
-	derivedEarly, err := HKDFExpandLabel(earlySecret, "derived", emptyHash[:], 32)
+	derivedEarly, err := hkdfExpandLabel(earlySecret, "derived", emptyHash[:], 32)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -192,7 +192,7 @@ func TestKeyScheduleChain(t *testing.T) {
 	}
 
 	// Derive "derived" from handshake secret
-	derivedHandshake, err := HKDFExpandLabel(handshakeSecret, "derived", emptyHash[:], 32)
+	derivedHandshake, err := hkdfExpandLabel(handshakeSecret, "derived", emptyHash[:], 32)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -223,7 +223,7 @@ func TestKeyScheduleChain(t *testing.T) {
 		t.Fatal("earlySecret not deterministic")
 	}
 
-	derivedEarly2, err := HKDFExpandLabel(earlySecret, "derived", emptyHash[:], 32)
+	derivedEarly2, err := hkdfExpandLabel(earlySecret, "derived", emptyHash[:], 32)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -239,7 +239,7 @@ func TestKeyScheduleChain(t *testing.T) {
 		t.Fatal("handshakeSecret not deterministic")
 	}
 
-	derivedHandshake2, err := HKDFExpandLabel(handshakeSecret, "derived", emptyHash[:], 32)
+	derivedHandshake2, err := hkdfExpandLabel(handshakeSecret, "derived", emptyHash[:], 32)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -256,14 +256,14 @@ func TestKeyScheduleChain(t *testing.T) {
 	}
 }
 
-// TestDeriveSecretConsistency verifies DeriveSecret produces correct output
-// lengths and is deterministic. It also cross-checks that DeriveSecret
-// correctly hashes the transcript and passes it as context to HKDFExpandLabel.
+// TestDeriveSecretConsistency verifies deriveSecret produces correct output
+// lengths and is deterministic. It also cross-checks that deriveSecret
+// correctly hashes the transcript and passes it as context to hkdfExpandLabel.
 func TestDeriveSecretConsistency(t *testing.T) {
 	secret := make([]byte, 32)
 
-	// DeriveSecret with empty transcript
-	out1, err := DeriveSecret(secret, "c e traffic", nil)
+	// deriveSecret with empty transcript
+	out1, err := deriveSecret(secret, "c e traffic", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -272,18 +272,18 @@ func TestDeriveSecretConsistency(t *testing.T) {
 	}
 
 	// Must be deterministic
-	out2, err := DeriveSecret(secret, "c e traffic", nil)
+	out2, err := deriveSecret(secret, "c e traffic", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if !bytes.Equal(out1, out2) {
-		t.Fatal("DeriveSecret not deterministic with empty transcript")
+		t.Fatal("deriveSecret not deterministic with empty transcript")
 	}
 
-	// DeriveSecret takes the transcript HASH, not the raw transcript.
+	// deriveSecret takes the transcript HASH, not the raw transcript.
 	transcript := []byte("hello tls 1.3 gm")
 	transcriptHash := sm3.Sum(transcript)
-	out3, err := DeriveSecret(secret, "e exp master", transcriptHash[:])
+	out3, err := deriveSecret(secret, "e exp master", transcriptHash[:])
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -291,14 +291,14 @@ func TestDeriveSecretConsistency(t *testing.T) {
 		t.Fatalf("output length: got %d, want 32", len(out3))
 	}
 
-	// Cross-verify: DeriveSecret(secret, label, hash) should equal
-	// HKDFExpandLabel(secret, label, hash, 32)
-	out4, err := HKDFExpandLabel(secret, "e exp master", transcriptHash[:], 32)
+	// Cross-verify: deriveSecret(secret, label, hash) should equal
+	// hkdfExpandLabel(secret, label, hash, 32)
+	out4, err := hkdfExpandLabel(secret, "e exp master", transcriptHash[:], 32)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if !bytes.Equal(out3, out4) {
-		t.Fatalf("DeriveSecret mismatch with manual HKDFExpandLabel:\n  got  %x\n  want %x", out3, out4)
+		t.Fatalf("deriveSecret mismatch with manual hkdfExpandLabel:\n  got  %x\n  want %x", out3, out4)
 	}
 }
 
@@ -311,7 +311,7 @@ func TestDeriveSecretDifferentLabels(t *testing.T) {
 	results := make(map[string]bool)
 
 	for _, label := range labels {
-		out, err := DeriveSecret(secret, label, nil)
+		out, err := deriveSecret(secret, label, nil)
 		if err != nil {
 			t.Fatal(err)
 		}

@@ -3,20 +3,20 @@ package tls13gm
 // TLS 1.3 key schedule label constants per RFC 8446 Section 7.1.
 // These labels are used with HKDF-Expand-Label in the key derivation pipeline.
 const (
-	// LabelDerived is used to derive the next secret in the key schedule.
-	LabelDerived = "derived"
+	// labelDerived is used to derive the next secret in the key schedule.
+	labelDerived = "derived"
 
-	// LabelFinished is used for the Finished message verify_data.
-	LabelFinished = "finished"
+	// labelFinished is used for the Finished message verify_data.
+	labelFinished = "finished"
 
-	// LabelResumption derives the resumption PSK from the resumption master
-	// secret: HKDF-Expand-Label(RMS, LabelResumption, ticket_nonce, Hash.length).
+	// labelResumption derives the resumption PSK from the resumption master
+	// secret: HKDF-Expand-Label(RMS, labelResumption, ticket_nonce, Hash.length).
 	//
-	// Naming note: this is "LabelResumption" (not "LabelResPsk") for historical
-	// readability; it does NOT correspond to LabelResumptionMaster ("res master")
+	// Naming note: this is "labelResumption" (not "LabelResPsk") for historical
+	// readability; it does NOT correspond to labelResumptionMaster ("res master")
 	// — the two operate at different stages of the key schedule. If you see
-	// "LabelResumption" in code, it means the PSK derivation step; if you see
-	// "LabelResumptionMaster", it means the RMS derivation step.
+	// "labelResumption" in code, it means the PSK derivation step; if you see
+	// "labelResumptionMaster", it means the RMS derivation step.
 	//
 	// ⚠ NON-STANDARD — BabaSSL/Tongsuo deviation from RFC 8446 §7.1.
 	// RFC 8446 §7.1 specifies "res psk":
@@ -31,46 +31,50 @@ const (
 	// labels are RFC-standard (verified against ssl/tls13_enc.c).
 	//
 	// pollux adopts Tongsuo's "resumption" for interoperability. This is the
-	// ONLY non-RFC label in tls13gm. pollux <-> pollux stays consistent (both
-	// ends use the same label); pollux <-> Tongsuo PSK resumption interops.
-	LabelResumption = "resumption"
+	// ONLY non-RFC label in tls13gm, and it is the DEFAULT (the zero value of
+	// ResumptionPSKMode) so that existing pollux ↔ Tongsuo deployments keep
+	// resuming without configuration. Deployments resuming against an
+	// RFC 8446-conformant peer select ResumptionPSKRFC8446 to use
+	// labelResumptionRFC8446 instead.
+	labelResumption = "resumption"
+
+	// labelResumptionRFC8446 is the RFC 8446 §7.1 label for the same step:
+	//
+	//	PSK = HKDF-Expand-Label(RMS, "res psk", ticket_nonce, Hash.length)
+	//
+	// Selected through ResumptionPSKRFC8446.
+	labelResumptionRFC8446 = "res psk"
 
 	// Traffic secret labels.
-	LabelClientEarlyTraffic = "c e traffic"
-	LabelClientHSTraffic    = "c hs traffic"
-	LabelServerHSTraffic    = "s hs traffic"
-	LabelClientAPTraffic    = "c ap traffic"
-	LabelServerAPTraffic    = "s ap traffic"
+	labelClientEarlyTraffic = "c e traffic"
+	labelClientHSTraffic    = "c hs traffic"
+	labelServerHSTraffic    = "s hs traffic"
+	labelClientAPTraffic    = "c ap traffic"
+	labelServerAPTraffic    = "s ap traffic"
 
 	// Exporter label.
-	LabelExporterMaster = "exp master"
+	labelExporterMaster = "exp master"
 
 	// Resumption master secret label.
-	LabelResumptionMaster = "res master"
+	labelResumptionMaster = "res master"
 
 	// Binder key labels (RFC 8446 §7.1).
-	LabelExternalBinder   = "ext binder"
-	LabelResumptionBinder = "res binder"
-
-	// Early exporter master secret label (RFC 8446 §7.1).
-	LabelEarlyExporterMaster = "e exp master"
-
-	// Key update label (RFC 8446 §7.2).
-	LabelTrafficUpdate = "traffic upd"
+	labelExternalBinder   = "ext binder"
+	labelResumptionBinder = "res binder"
 
 	// Key and IV derivation labels.
-	LabelKey = "key"
-	LabelIV  = "iv"
+	labelKey = "key"
+	labelIV  = "iv"
 
 	// QUIC packet protection labels per RFC 9001 §5.1.
 	// These replace the TLS "key"/"iv" labels when a traffic secret is used to
 	// protect QUIC packets rather than TLS 1.3 records.
-	LabelQUICKey = "quic key"
-	LabelQUICIV  = "quic iv"
-	LabelQUICHP  = "quic hp"
-	LabelQUICKU  = "quic ku"
+	labelQUICKey = "quic key"
+	labelQUICIV  = "quic iv"
+	labelQUICHP  = "quic hp"
+	labelQUICKU  = "quic ku"
 
 	// QUIC Initial secret derivation labels per RFC 9001 §5.2.
-	LabelQUICClientIn = "client in"
-	LabelQUICServerIn = "server in"
+	labelQUICClientIn = "client in"
+	labelQUICServerIn = "server in"
 )

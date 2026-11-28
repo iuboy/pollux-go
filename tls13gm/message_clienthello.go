@@ -5,9 +5,9 @@ import (
 	"fmt"
 )
 
-// ClientHelloMsg is the TLS 1.3 ClientHello (RFC 8446 §4.1.2), carrying only
+// clientHelloMsg is the TLS 1.3 ClientHello (RFC 8446 §4.1.2), carrying only
 // the fields the RFC 8998 handshake engine uses.
-type ClientHelloMsg struct {
+type clientHelloMsg struct {
 	// LegacyVersion is the legacy_version field (always 0x0303 in TLS 1.3).
 	LegacyVersion uint16
 	// Random is the 32-byte client random.
@@ -18,12 +18,12 @@ type ClientHelloMsg struct {
 	CipherSuites []uint16
 	// Extensions carries supported_versions, signature_algorithms,
 	// supported_groups, key_share, etc.
-	Extensions []Extension
+	Extensions []extension
 }
 
-func (*ClientHelloMsg) msgType() uint8 { return HandshakeTypeClientHello }
+func (*clientHelloMsg) msgType() uint8 { return HandshakeTypeClientHello }
 
-func (m *ClientHelloMsg) marshalBody() ([]byte, error) {
+func (m *clientHelloMsg) marshalBody() ([]byte, error) {
 	if len(m.LegacySessionID) > 32 {
 		return nil, fmt.Errorf("tls13gm: ClientHello legacy_session_id length %d exceeds 32", len(m.LegacySessionID))
 	}
@@ -49,7 +49,7 @@ func (m *ClientHelloMsg) marshalBody() ([]byte, error) {
 	return out, nil
 }
 
-func (m *ClientHelloMsg) unmarshalBody(b []byte) error {
+func (m *clientHelloMsg) unmarshalBody(b []byte) error {
 	p := 0
 	if len(b) < p+2+32 {
 		return errors.New("tls13gm: ClientHello truncated before session id")

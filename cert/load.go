@@ -6,17 +6,28 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"os"
 
+	"github.com/iuboy/pollux-go/internal/keyfile"
 	polluxSm2 "github.com/iuboy/pollux-go/sm2"
 	polluxSmx509 "github.com/iuboy/pollux-go/smx509"
 )
 
-// LoadKeyPairPEM loads a TLS certificate from PEM-encoded cert and key.
-// Supports SM2 keys. The cert PEM may contain a full chain (leaf + intermediate
-// CA certificates); all CERTIFICATE blocks are collected so the complete chain
-// is sent during the TLS/TLCP handshake.
+// ErrInsecureKeyPermissions is wrapped by the error the file loaders return
+// when the private key file is accessible by group or others (see
+// keyfile.OwnerOnly); match it with errors.Is. It is the same sentinel under
+// this package's name: cert, https and tlcp all refuse such a file.
+var ErrInsecureKeyPermissions = keyfile.ErrNotOwnerOnly
+
+// LoadKeyPairPEM loads a TLS certificate from PEM-encoded cert and key. It
+// supports SM2 keys and standard ones (RSA, ECDSA, Ed25519): an SM2 key is
+// parsed by the SM2-aware parser, anything else falls through to
+// crypto/tls's own tls.X509KeyPair, so one loader serves both the standard-TLS
+// config builders and the TLCP ones. The cert PEM may contain a full chain
+// (leaf + intermediate CA certificates); all CERTIFICATE blocks are collected
+// so the complete chain is sent during the TLS/TLCP handshake.
 //
 // Trailing content after/between blocks is tolerated as follows (matching
 // stdlib tls.X509KeyPair's lenient behavior): non-CERTIFICATE PEM blocks
@@ -68,6 +79,20 @@ func LoadKeyPairPEM(certPEM, keyPEM []byte) (tls.Certificate, error) {
 
 	key, err := polluxSm2.ParsePrivateKeyFromPEM(keyPEM)
 	if err != nil {
+		if errors.Is(err, polluxSm2.ErrNotSM2Key) || errors.Is(err, polluxSm2.ErrNoKeyInPEM) {
+			// Not an SM2 key: a standard one, which is exactly what the
+			// standard-TLS config builders take. Only these two outcomes fall
+			// through — they mean the key was recognised as no SM2 key. An
+			// encrypted PEM or a malformed SM2 key is returned as is. (Before
+			// this branch every standard key pair failed with "key is not
+			// SM2", although this package is the facade for standard X.509
+			// too.) X509KeyPair checks that the key matches the leaf itself.
+			stdPair, stdErr := tls.X509KeyPair(certPEM, keyPEM)
+			if stdErr != nil {
+				return tls.Certificate{}, fmt.Errorf("cert: parse private key: %w", stdErr)
+			}
+			return stdPair, nil
+		}
 		return tls.Certificate{}, fmt.Errorf("cert: parse private key: %w", err)
 	}
 
@@ -90,10 +115,13 @@ func LoadKeyPairPEM(certPEM, keyPEM []byte) (tls.Certificate, error) {
 }
 
 // validatePrivateKeyMatchesLeaf verifies that the parsed private key's public
-// counterpart matches the leaf certificate's public key. Currently only SM2
-// (ECDSA-on-P256) keys are checked because LoadKeyPairPEM only parses SM2
-// private keys via polluxSm2.ParsePrivateKeyFromPEM; if/when RSA/Ed25519 are
-// added this switch must grow correspondingly.
+// counterpart matches the leaf certificate's public key. It handles the SM2
+// keys LoadKeyPairPEM parses itself; standard key pairs go through
+// tls.X509KeyPair, which performs the same check on its side.
+//
+// sm2.PublicKey 是 ecdsa.PublicKey 的类型别名（pollux sm2 包约定），
+// 故 &sm2Key.PublicKey 即 *ecdsa.PublicKey，可直接用 Equal：它同时
+// 比较 X/Y 坐标与曲线，消除此前仅比坐标时跨曲线同坐标点的误匹配。
 func validatePrivateKeyMatchesLeaf(key any, leaf *x509.Certificate) error {
 	sm2Key, ok := key.(*polluxSm2.PrivateKey)
 	if !ok {
@@ -105,9 +133,6 @@ func validatePrivateKeyMatchesLeaf(key any, leaf *x509.Certificate) error {
 	if !ok {
 		return fmt.Errorf("cert: leaf certificate public key is %T, not ECDSA (SM2)", leaf.PublicKey)
 	}
-	// sm2.PublicKey 是 ecdsa.PublicKey 的类型别名（pollux sm2 包约定），
-	// 故 &sm2Key.PublicKey 即 *ecdsa.PublicKey，可直接用 Equal：它同时
-	// 比较 X/Y 坐标与曲线，消除此前仅比坐标时跨曲线同坐标点的误匹配。
 	keyPub := &sm2Key.PublicKey
 	if !certPub.Equal(keyPub) {
 		return fmt.Errorf("cert: private key does not match leaf certificate's public key")
@@ -116,7 +141,15 @@ func validatePrivateKeyMatchesLeaf(key any, leaf *x509.Certificate) error {
 }
 
 // LoadKeyPairFiles loads a TLS certificate from cert and key files.
+//
+// The key file must not be accessible by group or others (see
+// keyfile.OwnerOnly); a deployment that manages key permissions some
+// other way — a Kubernetes secret volume, say, which mounts files 0644 by
+// default — reads the file itself and calls [LoadKeyPairPEM].
 func LoadKeyPairFiles(certFile, keyFile string) (tls.Certificate, error) {
+	if err := keyfile.OwnerOnly(keyFile); err != nil {
+		return tls.Certificate{}, fmt.Errorf("cert: %w", err)
+	}
 	certPEM, err := os.ReadFile(certFile)
 	if err != nil {
 		return tls.Certificate{}, fmt.Errorf("cert: read cert file: %w", err)

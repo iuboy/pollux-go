@@ -192,22 +192,18 @@ func createTempCertForEnvelope() (*smx509.Certificate, []byte, error) {
 		return nil, nil, err
 	}
 	// The temporary private key is only needed to self-sign the throwaway
-	// recipient certificate; it is never used to decrypt anything. Zero its
-	// scalar value immediately after signing per the minimal-exposure principle
-	// in docs/security/memory-management.md.
+	// recipient certificate; it is never used to decrypt anything. Wipe its
+	// scalar as soon as this function returns, per the minimal-exposure
+	// principle in docs/security/memory-management.md.
 	//
-	// NOTE: math/big.Int does not expose its internal nat words, so a fully
-	// secure overwrite of the backing array is impossible from outside the
-	// type. The previous FillBytes-into-scratch + zero-scratch pattern only
-	// cleared a COPY of the scalar (FillBytes is a read), leaving the real key
-	// intact — a silent no-op. SetInt64(0) at least zeroes the logical scalar
-	// value so the key is no longer usable or directly readable. This matches
-	// jwt.sm2SignerVerifier.Zeroize and is the best-effort convention Go's own
-	// crypto/ecdsa documents for big.Int-backed keys.
+	// Two earlier forms erased nothing: a FillBytes-into-scratch + zero-scratch
+	// pattern cleared a COPY (FillBytes is a read), and SetInt64(0) only
+	// truncates the limb slice — math/big's representation of zero — leaving
+	// the words in the backing array. ZeroInt overwrites them through Bits().
+	// (gmsm's sm2.PrivateKey also caches (d+1)^-1 mod n when it signs; that
+	// unexported value is out of reach here.)
 	defer func() {
-		if tmpPriv != nil && tmpPriv.D != nil {
-			tmpPriv.D.SetInt64(0)
-		}
+		memsecure.ZeroInt(tmpPriv.D)
 	}()
 
 	sn, err := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 128))

@@ -28,7 +28,7 @@ func gmAccepted0RTTServerPair(t *testing.T) (client, server *GMCryptoSetup) {
 	psk := bytes32(0xE2)
 	params := gmRestoreServerParams(t)
 	savedRaw := params.Marshal(protocol.PerspectiveServer)
-	identity, err := tls13gm.EncryptSessionTicketWithData(tek, psk, 0, 7200, savedRaw)
+	identity, err := tls13gm.EncryptSessionTicketWithData(tek, psk, 0, 7200, savedRaw, tls13gm.TicketBinding{ALPN: "echo"})
 	if err != nil {
 		t.Fatalf("EncryptSessionTicketWithData: %v", err)
 	}
@@ -57,7 +57,7 @@ func gmAccepted0RTTServerPair(t *testing.T) (client, server *GMCryptoSetup) {
 		NextProtos:        []string{"echo"},
 		SessionTicketKeys: func() [][]byte { return [][]byte{tek} },
 		AllowEarlyData:    true,
-		EarlyDataAcceptor: func([]byte, time.Duration) bool { return true },
+		EarlyDataAcceptor: func(psk, appData []byte, realAge time.Duration) bool { return true },
 	}, params, utils.DefaultLogger, protocol.Version1, true)
 	if err != nil {
 		t.Fatalf("NewGMCryptoSetupServer: %v", err)

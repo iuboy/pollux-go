@@ -322,12 +322,12 @@ func TestLookupResumedSession_VerifyIfGiven_EmptyCertsCached(t *testing.T) {
 		clientAuth:   RequireAndVerifyClientCert,
 	}, false)
 	serverConn.vers = tlcpVersionTLCP
-	if got := serverConn.lookupResumedSession(ch, suite); got != nil {
+	if got := serverConn.lookupResumedSession(ch, suite, ""); got != nil {
 		t.Fatal("RequireAndVerifyClientCert 下无身份缓存条目被 resume")
 	}
 	// 可选模式：按原样 resume。
 	serverConn.config.clientAuth = VerifyClientCertIfGiven
-	if got := serverConn.lookupResumedSession(ch, suite); got == nil {
+	if got := serverConn.lookupResumedSession(ch, suite, ""); got == nil {
 		t.Fatal("VerifyClientCertIfGiven 下无证书缓存条目应按原样 resume（无可验对象）")
 	}
 }

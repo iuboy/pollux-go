@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"os"
 
+	"github.com/iuboy/pollux-go/internal/keyfile"
 	"github.com/iuboy/pollux-go/sm2"
 	polluxSmx509 "github.com/iuboy/pollux-go/smx509"
 )
@@ -31,7 +32,15 @@ type DualCertPair struct {
 }
 
 // LoadDualCertPair loads a dual certificate pair from PEM files.
+//
+// The key files must not be accessible by group or others — the rule every
+// private key file loader in this module applies (keyfile.OwnerOnly). A
+// deployment that manages key permissions some other way reads the files and
+// uses LoadDualCertPairFromPEM.
 func LoadDualCertPair(signCertFile, signKeyFile, encCertFile, encKeyFile string) (*DualCertPair, error) {
+	if err := keyfile.OwnerOnlyAll(signKeyFile, encKeyFile); err != nil {
+		return nil, fmt.Errorf("tlcp: %w", err)
+	}
 	signCert, err := loadCertificate(signCertFile)
 	if err != nil {
 		return nil, fmt.Errorf("tlcp: load sign cert: %w", err)

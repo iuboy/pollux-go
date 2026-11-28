@@ -1,0 +1,34 @@
+name: Vulnerability check
+
+# Weekly govulncheck on top of the per-push run in ci.yml.
+#
+# It exists because govulncheck is evaluated against the toolchain named by
+# go.mod (`go-version-file: go.mod`). A stdlib advisory fixed in a newer patch
+# release only shows up when that baseline is old enough — GO-2026-6859
+# (fixed in Go 1.26.11) turned the per-push step red the next time anyone
+# pushed. The weekly run surfaces that condition on its own, with a link to
+# the advisory, instead of as a surprise failure on an unrelated change.
+
+on:
+  schedule:
+    - cron: '41 4 * * 1' # weekly, Monday 04:41 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  govulncheck:
+    name: govulncheck (toolchain baseline)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: govulncheck
+        run: |
+          go install golang.org/x/vuln/cmd/govulncheck@v1.10.0
+          govulncheck ./...

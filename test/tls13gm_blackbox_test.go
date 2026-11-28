@@ -41,32 +41,6 @@ func TestBlackBox_TLS13GM_SuiteName(t *testing.T) {
 	}
 }
 
-func TestBlackBox_TLS13GM_HKDFExpandLabel(t *testing.T) {
-	secret := make([]byte, 32)
-	_, _ = rand.Read(secret)
-
-	out, err := polluxTLS13GM.HKDFExpandLabel(secret, "key", nil, 16)
-	if err != nil {
-		t.Fatalf("HKDFExpandLabel: %v", err)
-	}
-	if len(out) != 16 {
-		t.Errorf("output length: got %d, want 16", len(out))
-	}
-}
-
-func TestBlackBox_TLS13GM_DeriveSecret(t *testing.T) {
-	secret := make([]byte, 32)
-	_, _ = rand.Read(secret)
-
-	out, err := polluxTLS13GM.DeriveSecret(secret, "c hs traffic", []byte("transcript"))
-	if err != nil {
-		t.Fatalf("DeriveSecret: %v", err)
-	}
-	if len(out) != 32 {
-		t.Errorf("output length: got %d, want 32", len(out))
-	}
-}
-
 func TestBlackBox_TLS13GM_SM4GCM_AEAD_RoundTrip(t *testing.T) {
 	key, _ := polluxSM4.GenerateKey()
 	fixedNonce := make([]byte, 12)

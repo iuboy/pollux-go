@@ -28,6 +28,8 @@ COVER_HTML ?= coverage.html
 #          PBE/legacy-cert compatibility paths
 #   G402  — InsecureSkipVerify is a caller config flag with fail-closed defaults
 # Listed on the command line because gosec dev ignores the config's "exclude" key.
+# G103 (unsafe) is NOT excluded: a new unsafe call anywhere outside the
+# `#nosec`-annotated memsecure zeroing helpers is reported and fails the gate.
 GOSEC_EXCLUDE ?= G104,G115,G304,G401,G402,G405,G501,G502,G505
 
 .PHONY: test test-unit test-integration cover cover-html vet gosec build clean fmt fmt-check doc
@@ -41,13 +43,25 @@ vet:
 	$(GO) vet ./...
 
 ## gosec: run gosec, excluding reviewed-as-safe rules (see GOSEC_EXCLUDE above).
-## G103 (memsecure unsafe for key zeroing) remains reported by design — it must
-## stay visible so new unsafe uses are noticed. The vendored quic-go/ fork is
-## excluded (upstream code with its own unsafe socket helpers that we cannot
-## change) — same exclusion CI applies, keeping local `make gosec` in sync with
-## the CI lint job.
+## The vendored quic-go/ fork is excluded (upstream code with its own unsafe
+## socket helpers that we cannot change) — same exclusion CI applies, keeping
+## local `make gosec` in sync with the CI lint job.
+##
+## gosec is fed DIRECTORIES, not `go list` import paths: since v2.30.0 an
+## argument gosec cannot resolve as a path is skipped ("Skipping: … Path
+## doesn't exist") with exit status 0, so the import-path form scanned zero
+## files while staying green (and `-quiet` hid the Skipping lines). Without
+## `-quiet` the run ends in a summary whose `Files:` count must be non-zero.
 gosec:
-	go list ./... | grep -v '/quic-go' | xargs gosec -exclude $(GOSEC_EXCLUDE) -quiet
+	@dirs=$$(go list ./... | grep -v '/quic-go' \
+		| sed -e 's#^github.com/iuboy/pollux-go$$#.#' -e 's#^github\.com/iuboy/pollux-go/#./#'); \
+	out=$$(printf '%s\n' "$$dirs" | xargs gosec -exclude $(GOSEC_EXCLUDE) 2>&1) && rc=0 || rc=$$?; \
+	esc=$$(printf '\033'); \
+	plain=$$(printf '%s\n' "$$out" | sed -E "s/$${esc}\\[[0-9;]*m//g"); \
+	printf '%s\n' "$$plain"; \
+	if printf '%s\n' "$$plain" | grep -Eq '^[[:space:]]*Files[[:space:]]*:[[:space:]]*0$$'; then \
+		echo "gosec scanned 0 files"; exit 1; fi; \
+	exit $$rc
 
 ## test: run all tests incl. integration (race detector enabled).
 test:

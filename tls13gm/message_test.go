@@ -6,9 +6,9 @@ import (
 )
 
 func TestExtensionVectorRoundTrip(t *testing.T) {
-	exts := []Extension{
-		{Type: ExtensionTypeSupportedVersions, Data: []byte{0x02, 0x03, 0x03}},
-		{Type: ExtensionTypeKeyShare, Data: bytes.Repeat([]byte{0x11}, 69)},
+	exts := []extension{
+		{Type: extensionTypeSupportedVersions, Data: []byte{0x02, 0x03, 0x03}},
+		{Type: extensionTypeKeyShare, Data: bytes.Repeat([]byte{0x11}, 69)},
 	}
 	enc, err := marshalExtensions(exts)
 	if err != nil {
@@ -52,21 +52,21 @@ func keyShareEntry(group uint16, key []byte) []byte {
 
 func TestClientHello_RoundTrip(t *testing.T) {
 	sid := []byte{0xA0, 0xB1, 0xC2, 0xD3}
-	key := bytes.Repeat([]byte{0x42}, CurveSM2KeySize) // 65 bytes
-	orig := &ClientHelloMsg{
-		LegacyVersion:   uint16(VersionTLS13),
+	key := bytes.Repeat([]byte{0x42}, curveSM2KeySize) // 65 bytes
+	orig := &clientHelloMsg{
+		LegacyVersion:   uint16(versionTLS13),
 		Random:          [32]byte{0x01, 0x02, 0x03},
 		LegacySessionID: sid,
 		CipherSuites:    []uint16{TLS_SM4_GCM_SM3},
-		Extensions: []Extension{
-			{Type: ExtensionTypeSupportedVersions, Data: supportedVersionsClient()},
-			{Type: ExtensionTypeSignatureAlgorithms, Data: []byte{0x00, 0x02, byte(SM2SigSM3 >> 8), byte(SM2SigSM3 & 0xff)}},
-			{Type: ExtensionTypeSupportedGroups, Data: []byte{0x00, 0x02, byte(CurveSM2 >> 8), byte(CurveSM2 & 0xff)}},
-			{Type: ExtensionTypeKeyShare, Data: keyShareEntry(CurveSM2, key)},
+		Extensions: []extension{
+			{Type: extensionTypeSupportedVersions, Data: supportedVersionsClient()},
+			{Type: extensionTypeSignatureAlgorithms, Data: []byte{0x00, 0x02, byte(SM2SigSM3 >> 8), byte(SM2SigSM3 & 0xff)}},
+			{Type: extensionTypeSupportedGroups, Data: []byte{0x00, 0x02, byte(curveSM2 >> 8), byte(curveSM2 & 0xff)}},
+			{Type: extensionTypeKeyShare, Data: keyShareEntry(curveSM2, key)},
 		},
 	}
 
-	full, err := MarshalHandshakeMessage(orig)
+	full, err := marshalHandshakeMessage(orig)
 	if err != nil {
 		t.Fatalf("marshal: %v", err)
 	}
@@ -82,7 +82,7 @@ func TestClientHello_RoundTrip(t *testing.T) {
 		t.Fatalf("type %d", msgType)
 	}
 
-	var got ClientHelloMsg
+	var got clientHelloMsg
 	if err := got.unmarshalBody(body); err != nil {
 		t.Fatalf("unmarshal: %v", err)
 	}
@@ -101,7 +101,7 @@ func TestClientHello_RoundTrip(t *testing.T) {
 	if len(got.Extensions) != len(orig.Extensions) {
 		t.Fatalf("extensions %d", len(got.Extensions))
 	}
-	ks := findExtension(got.Extensions, ExtensionTypeKeyShare)
+	ks := findExtension(got.Extensions, extensionTypeKeyShare)
 	if ks == nil || !bytes.Contains(ks, key) {
 		t.Error("key_share not recovered")
 	}
@@ -109,18 +109,18 @@ func TestClientHello_RoundTrip(t *testing.T) {
 
 func TestServerHello_RoundTrip(t *testing.T) {
 	sid := []byte{0x11, 0x22}
-	key := bytes.Repeat([]byte{0x55}, CurveSM2KeySize)
-	orig := &ServerHelloMsg{
-		LegacyVersion:   uint16(VersionTLS13),
+	key := bytes.Repeat([]byte{0x55}, curveSM2KeySize)
+	orig := &serverHelloMsg{
+		LegacyVersion:   uint16(versionTLS13),
 		Random:          [32]byte{0xDE, 0xAD},
 		LegacySessionID: sid,
 		CipherSuite:     TLS_SM4_GCM_SM3,
-		Extensions: []Extension{
-			{Type: ExtensionTypeSupportedVersions, Data: []byte{0x03, 0x03}},
-			{Type: ExtensionTypeKeyShare, Data: keyShareEntry(CurveSM2, key)},
+		Extensions: []extension{
+			{Type: extensionTypeSupportedVersions, Data: []byte{0x03, 0x03}},
+			{Type: extensionTypeKeyShare, Data: keyShareEntry(curveSM2, key)},
 		},
 	}
-	full, err := MarshalHandshakeMessage(orig)
+	full, err := marshalHandshakeMessage(orig)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -128,7 +128,7 @@ func TestServerHello_RoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var got ServerHelloMsg
+	var got serverHelloMsg
 	if err := got.unmarshalBody(body); err != nil {
 		t.Fatalf("unmarshal: %v", err)
 	}
@@ -138,19 +138,19 @@ func TestServerHello_RoundTrip(t *testing.T) {
 	if !bytes.Equal(got.LegacySessionID, sid) {
 		t.Error("session id mismatch")
 	}
-	ks := findExtension(got.Extensions, ExtensionTypeKeyShare)
+	ks := findExtension(got.Extensions, extensionTypeKeyShare)
 	if ks == nil || !bytes.Contains(ks, key) {
 		t.Error("key_share not recovered")
 	}
 }
 
 func TestEncryptedExtensions_RoundTrip(t *testing.T) {
-	for _, exts := range [][]Extension{
+	for _, exts := range [][]extension{
 		nil, // empty (common minimal case)
-		{{Type: ExtensionTypeALPN, Data: []byte{0x00, 0x03, 0x02, 'h', '2'}}},
+		{{Type: extensionTypeALPN, Data: []byte{0x00, 0x03, 0x02, 'h', '2'}}},
 	} {
-		orig := &EncryptedExtensionsMsg{Extensions: exts}
-		full, err := MarshalHandshakeMessage(orig)
+		orig := &encryptedExtensionsMsg{Extensions: exts}
+		full, err := marshalHandshakeMessage(orig)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -158,7 +158,7 @@ func TestEncryptedExtensions_RoundTrip(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		var got EncryptedExtensionsMsg
+		var got encryptedExtensionsMsg
 		if err := got.unmarshalBody(body); err != nil {
 			t.Fatalf("unmarshal: %v", err)
 		}
@@ -170,8 +170,8 @@ func TestEncryptedExtensions_RoundTrip(t *testing.T) {
 
 func TestFinished_RoundTrip(t *testing.T) {
 	verify := bytes.Repeat([]byte{0x7A}, 32) // HMAC-SM3 output size
-	orig := &FinishedMsg{VerifyData: verify}
-	full, err := MarshalHandshakeMessage(orig)
+	orig := &finishedMsg{VerifyData: verify}
+	full, err := marshalHandshakeMessage(orig)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -179,7 +179,7 @@ func TestFinished_RoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var got FinishedMsg
+	var got finishedMsg
 	if err := got.unmarshalBody(body); err != nil {
 		t.Fatalf("unmarshal: %v", err)
 	}
@@ -189,11 +189,11 @@ func TestFinished_RoundTrip(t *testing.T) {
 }
 
 func TestClientHello_RejectsTrailing(t *testing.T) {
-	orig := &ClientHelloMsg{
-		LegacyVersion: uint16(VersionTLS13),
+	orig := &clientHelloMsg{
+		LegacyVersion: uint16(versionTLS13),
 		CipherSuites:  []uint16{TLS_SM4_GCM_SM3},
 	}
-	full, err := MarshalHandshakeMessage(orig)
+	full, err := marshalHandshakeMessage(orig)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -203,8 +203,43 @@ func TestClientHello_RejectsTrailing(t *testing.T) {
 	}
 	// Append a stray byte: unmarshalling must fail rather than silently accept.
 	body = append(body, 0xFF)
-	var got ClientHelloMsg
+	var got clientHelloMsg
 	if err := got.unmarshalBody(body); err == nil {
 		t.Error("expected error for trailing bytes")
+	}
+}
+
+// TestReadHandshakeMessage_SizeLimit pins the per-type body limits — 64 KiB for
+// every message, 256 KiB for Certificate, as in crypto/tls. The check runs on
+// the declared length, so an oversized header is rejected before its body is
+// buffered.
+func TestReadHandshakeMessage_SizeLimit(t *testing.T) {
+	header := func(msgType uint8, length int) []byte {
+		return []byte{msgType, byte(length >> 16), byte(length >> 8), byte(length)}
+	}
+	for _, c := range []struct {
+		name    string
+		msgType uint8
+		limit   int
+	}{
+		{"Finished", HandshakeTypeFinished, maxHandshakeBody},
+		{"ClientHello", HandshakeTypeClientHello, maxHandshakeBody},
+		{"NewSessionTicket", HandshakeTypeNewSessionTicket, maxHandshakeBody},
+		{"Certificate", HandshakeTypeCertificate, maxCertificateMsgBody},
+	} {
+		// At the limit: accepted, provided the body is really there.
+		atLimit := append(header(c.msgType, c.limit), bytes.Repeat([]byte{0}, c.limit)...)
+		_, body, n, err := ReadHandshakeMessage(atLimit)
+		if err != nil || len(body) != c.limit || n != 4+c.limit {
+			t.Errorf("%s at %d bytes: len(body) = %d, n = %d, err = %v; want accepted", c.name, c.limit, len(body), n, err)
+		}
+		// One byte over, header only: rejected on the declared length.
+		if _, _, _, err := ReadHandshakeMessage(header(c.msgType, c.limit+1)); err == nil {
+			t.Errorf("%s declaring %d bytes: accepted; want rejected", c.name, c.limit+1)
+		}
+	}
+	// Certificate's larger allowance does not carry over to other types.
+	if _, _, _, err := ReadHandshakeMessage(header(HandshakeTypeFinished, maxCertificateMsgBody)); err == nil {
+		t.Errorf("Finished declaring %d bytes: accepted; want rejected", maxCertificateMsgBody)
 	}
 }

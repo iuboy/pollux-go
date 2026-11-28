@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net"
 	"time"
+	"unicode/utf8"
 
 	"golang.org/x/crypto/ssh"
 )
@@ -197,6 +198,55 @@ func isPrincipalChar(ch rune) bool {
 		return true
 	}
 	return false
+}
+
+// MaxKeyIDLength 是 Key ID 的字节上限。
+const MaxKeyIDLength = 256
+
+// ValidateKeyID 验证证书的 Key ID：非空、不超长、只含可见文本。
+//
+// OpenSSH 在每次成功认证时把 Key ID 原样写进 auth.log（"ID %s"），签发方
+// 的审计日志与证书库同样记录它。换行可以伪造日志行，ESC 序列可以改变
+// 终端显示，双向控制字符与零宽字符可以让同一个 ID 显示成另一个样子——
+// 与 principal 是同一类注入面，而 principal 早有白名单。Key ID 不像
+// principal 那样有稳定的字符集约定（"user@host"、UUID、"host:web-1" 都
+// 常见），所以这里只拒绝不可见与改写显示的字符，可见的 Unicode 照常放行。
+func ValidateKeyID(keyID string) error {
+	if keyID == "" {
+		return errors.New("密钥 ID 不能为空")
+	}
+	if len(keyID) > MaxKeyIDLength {
+		return fmt.Errorf("密钥 ID 超过最大长度 %d 字节（got %d）", MaxKeyIDLength, len(keyID))
+	}
+	if !utf8.ValidString(keyID) {
+		return errors.New("密钥 ID 不是合法的 UTF-8 文本")
+	}
+	for _, ch := range keyID {
+		if !isVisibleKeyIDRune(ch) {
+			return fmt.Errorf("密钥 ID 含不可见或改写显示的字符 %q", ch)
+		}
+	}
+	return nil
+}
+
+// isVisibleKeyIDRune 报告 ch 能否出现在 Key ID 里：排除 C0/C1 控制字符
+// （含换行、ESC、CSI）、行/段分隔符、双向控制字符与零宽字符。
+func isVisibleKeyIDRune(ch rune) bool {
+	switch {
+	case ch < 0x20 || ch == 0x7f: // C0 控制字符、DEL
+		return false
+	case ch >= 0x80 && ch <= 0x9f: // C1 控制字符（含 CSI 0x9b）
+		return false
+	case ch == 0x2028 || ch == 0x2029: // 行分隔符、段分隔符
+		return false
+	case ch >= 0x202a && ch <= 0x202f: // 双向嵌入/覆盖/隔离
+		return false
+	case ch >= 0x2066 && ch <= 0x2069: // 双向隔离
+		return false
+	case ch >= 0x200b && ch <= 0x200f, ch == 0x2060, ch == 0xfeff: // 零宽字符
+		return false
+	}
+	return true
 }
 
 // ValidateSourceAddresses 验证源地址列表。

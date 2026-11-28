@@ -1,0 +1,42 @@
+# Dependabot version updates.
+#
+# The go directive in go.mod is the project's toolchain baseline (CI runs on
+# exactly that version), so stdlib advisories surface through govulncheck
+# rather than here — they are handled by bumping the go directive.
+#
+# The vendored quic-go/ fork is its own module with its own go.mod. Its
+# UPSTREAM sync is the git-subtree procedure in quic-go/PATCHES.md, NOT a
+# dependency bump, so the root module's nominal requirement on
+# github.com/quic-go/quic-go (which `replace` points at ./quic-go) is ignored.
+# In the other direction the fork resolves pollux-go through
+# `replace => ..`, so its requirement on pollux-go is ignored too.
+
+version: 2
+updates:
+  - package-ecosystem: gomod
+    directory: /
+    schedule:
+      interval: weekly
+    ignore:
+      - dependency-name: "github.com/quic-go/quic-go"
+    groups:
+      go-modules:
+        patterns: ["*"]
+
+  - package-ecosystem: gomod
+    directory: /quic-go
+    schedule:
+      interval: weekly
+    ignore:
+      - dependency-name: "github.com/iuboy/pollux-go"
+    groups:
+      fork-go-modules:
+        patterns: ["*"]
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      github-actions:
+        patterns: ["*"]

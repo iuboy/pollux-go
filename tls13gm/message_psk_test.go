@@ -8,7 +8,7 @@ import (
 )
 
 func TestPreSharedKeyExtension_RoundTrip(t *testing.T) {
-	identities := []PskIdentity{
+	identities := []pskIdentity{
 		{Identity: bytes.Repeat([]byte{0xAB}, sm3.Size), ObfuscatedTicketAge: 0x11223344},
 	}
 	binders := [][]byte{bytes.Repeat([]byte{0xCD}, sm3.Size)}
@@ -31,7 +31,7 @@ func TestPreSharedKeyExtension_RoundTrip(t *testing.T) {
 // TestPreSharedKeyExtension_EmptyBinders verifies that a nil binders slice
 // yields the on-wire extension with an empty binders vector (length 0).
 func TestPreSharedKeyExtension_EmptyBinders(t *testing.T) {
-	identities := []PskIdentity{{Identity: []byte("psk"), ObfuscatedTicketAge: 1}}
+	identities := []pskIdentity{{Identity: []byte("psk"), ObfuscatedTicketAge: 1}}
 	trunc, err := marshalPreSharedKeyExtension(identities, nil)
 	if err != nil {
 		t.Fatalf("marshal empty-binders: %v", err)
@@ -46,9 +46,9 @@ func TestPreSharedKeyExtension_EmptyBinders(t *testing.T) {
 }
 
 func TestPSKKeyExchangeModes_RoundTrip(t *testing.T) {
-	modes := []uint8{PSKKeyExchangeModeDHEKE}
+	modes := []uint8{pskKeyExchangeModeDHEKE}
 	data := marshalPSKKeyExchangeModesExtension(modes)
-	if len(data) != 2 || data[0] != 1 || data[1] != PSKKeyExchangeModeDHEKE {
+	if len(data) != 2 || data[0] != 1 || data[1] != pskKeyExchangeModeDHEKE {
 		t.Fatalf("encoded psk_key_exchange_modes = %x, want [01 01]", data)
 	}
 }
@@ -84,21 +84,21 @@ func TestDeriveEarlyTrafficKeys(t *testing.T) {
 	psk := bytes.Repeat([]byte{0x42}, sm3.Size)
 	trHash := bytes.Repeat([]byte{0x11}, sm3.Size)
 
-	keys1, err := DeriveEarlyTrafficKeys(psk, trHash)
+	keys1, _, err := deriveEarlyTrafficKeys(psk, trHash)
 	if err != nil {
-		t.Fatalf("DeriveEarlyTrafficKeys: %v", err)
+		t.Fatalf("deriveEarlyTrafficKeys: %v", err)
 	}
-	keys2, _ := DeriveEarlyTrafficKeys(psk, trHash)
+	keys2, _, _ := deriveEarlyTrafficKeys(psk, trHash)
 	if !bytes.Equal(keys1.AEADKey, keys2.AEADKey) || !bytes.Equal(keys1.AEADIV, keys2.AEADIV) {
 		t.Fatal("0-RTT keys not deterministic")
 	}
 	// Different PSK must yield different keys.
-	keys3, _ := DeriveEarlyTrafficKeys(bytes.Repeat([]byte{0x43}, sm3.Size), trHash)
+	keys3, _, _ := deriveEarlyTrafficKeys(bytes.Repeat([]byte{0x43}, sm3.Size), trHash)
 	if bytes.Equal(keys1.AEADKey, keys3.AEADKey) {
 		t.Fatal("0-RTT keys identical for different PSK")
 	}
 	// Different transcript must yield different keys.
-	keys4, _ := DeriveEarlyTrafficKeys(psk, bytes.Repeat([]byte{0x22}, sm3.Size))
+	keys4, _, _ := deriveEarlyTrafficKeys(psk, bytes.Repeat([]byte{0x22}, sm3.Size))
 	if bytes.Equal(keys1.AEADKey, keys4.AEADKey) {
 		t.Fatal("0-RTT keys identical for different transcript")
 	}

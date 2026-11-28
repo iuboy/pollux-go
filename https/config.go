@@ -10,6 +10,7 @@ import (
 	"time"
 
 	polluxCert "github.com/iuboy/pollux-go/cert"
+	"github.com/iuboy/pollux-go/internal/keyfile"
 	polluxSm2 "github.com/iuboy/pollux-go/sm2"
 	"github.com/iuboy/pollux-go/tlcp"
 )
@@ -118,7 +119,15 @@ type ServerOptions struct {
 }
 
 // LoadTLCPCertificates loads a TLCP dual certificate pair from files.
+//
+// The key files must not be accessible by group or others (the rule every
+// private key file loader in this module applies, see keyfile.OwnerOnly); a
+// deployment that manages key permissions some other way uses
+// LoadTLCPCertificatesFromPEM with the file contents.
 func (o *ServerOptions) LoadTLCPCertificates(signCertFile, signKeyFile, encCertFile, encKeyFile string) error {
+	if err := keyfile.OwnerOnlyAll(signKeyFile, encKeyFile); err != nil {
+		return fmt.Errorf("pollux/https: %w", err)
+	}
 	signCert, err := loadSM2KeyPairFromFile(signCertFile, signKeyFile)
 	if err != nil {
 		return err
@@ -147,8 +156,14 @@ func (o *ServerOptions) LoadTLCPCertificatesFromPEM(signCertPEM, signKeyPEM, enc
 	return nil
 }
 
-// LoadTLSCertificate loads a standard TLS certificate from files.
+// LoadTLSCertificate loads a standard TLS certificate from files. The key
+// file must not be accessible by group or others (keyfile.OwnerOnly), like
+// every private key file loader in this module; crypto/tls's own loader does
+// not look.
 func (o *ServerOptions) LoadTLSCertificate(certFile, keyFile string) error {
+	if err := keyfile.OwnerOnly(keyFile); err != nil {
+		return fmt.Errorf("pollux/https: %w", err)
+	}
 	cert, err := tls.LoadX509KeyPair(certFile, keyFile)
 	if err != nil {
 		return err
@@ -372,11 +387,20 @@ type ClientOptions struct {
 	// Timeout controls the end-to-end client request timeout. Same pointer
 	// semantics as ServerOptions.ReadTimeout:
 	//
-	//   - nil  → no client.Timeout (http.Client default: unlimited per-request)
+	//   - nil  → defaultClientTimeout (120s)
 	//   - non-nil non-zero → the explicit duration
 	//   - non-nil zero     → explicitly no timeout
 	Timeout      *time.Duration
 	MaxRedirects int // Maximum number of HTTP redirects (default: 10). Set to -1 to disable redirect following.
+
+	// AllowPlaintextRedirect permits a redirect that leaves https for a
+	// plaintext scheme (http). Such a redirect is refused by default: the
+	// headers of the request — an API key a caller added, for instance — are
+	// re-sent to the redirect target, and over http they travel in the clear.
+	// net/http's own client follows the redirect; this one does not unless
+	// asked. The refusing call returns the redirect response itself together
+	// with the error.
+	AllowPlaintextRedirect bool
 }
 
 // buildTLCPClientConfig builds a tlcp.Config for client use.

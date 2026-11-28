@@ -40,4 +40,30 @@
 //   - HS256/HS512: symmetric secret ([]byte).
 //   - SM2-SM3: *sm2.PrivateKey for signing, *ecdsa.PublicKey for verifying.
 //     Use [github.com/iuboy/pollux-go/sm2] PEM helpers to load keys.
+//   - ES256: *ecdsa.PrivateKey over P-256 for signing, *ecdsa.PublicKey for
+//     verifying.
+//
+// # Claim validation
+//
+// On top of the signature and the alg check, Verify applies golang-jwt's
+// default claim validation: exp is required and checked, as are nbf and the
+// iss/aud values configured on the verifier, with no clock leeway. Three
+// behaviors are left at the library defaults on purpose. None of them is
+// reachable without the signing key, so none is a vulnerability; a deployment
+// that needs stricter semantics should validate the payload itself.
+//
+//   - A quoted NumericDate is accepted: {"exp": "1893456000"} is treated as
+//     the JSON number 1893456000. RFC 7519 requires a number, but the
+//     comparison is unchanged, so an expired token stays rejected.
+//   - iat is decoded but never compared with the current time. golang-jwt
+//     checks it only under WithIssuedAt, which this package does not pass, so
+//     a token whose iat lies in the future verifies.
+//   - A payload object with a repeated member name is decoded by
+//     encoding/json, where the last value wins. Parsers disagree on this, so
+//     an issuer must not emit one: a consumer on a first-wins parser would
+//     read a different claim than this verifier did.
+//
+// The three are pinned by TestVerify_DocumentedLenientClaims, so that a
+// golang-jwt upgrade which changes them fails a test until this section is
+// updated.
 package jwt

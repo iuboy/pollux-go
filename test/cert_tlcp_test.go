@@ -11,6 +11,7 @@ import (
 	"time"
 
 	polluxCert "github.com/iuboy/pollux-go/cert"
+	polluxCertTLCP "github.com/iuboy/pollux-go/cert/tlcp"
 	polluxSM2 "github.com/iuboy/pollux-go/sm2"
 	polluxSmx509 "github.com/iuboy/pollux-go/smx509"
 	polluxTLCP "github.com/iuboy/pollux-go/tlcp"
@@ -116,13 +117,13 @@ func TestBlackBox_Cert_BuildTLCPConfig_Basic(t *testing.T) {
 	encRoots := polluxCert.NewPool()
 	encRoots.AddCert(caCert)
 
-	cfg, err := polluxCert.BuildTLCPConfig(polluxCert.TLCPProxyOptions{
+	cfg, err := polluxCertTLCP.BuildConfig(polluxCertTLCP.Options{
 		Certificates: dual,
 		SignRoots:    signRoots,
 		EncRoots:     encRoots,
 	})
 	if err != nil {
-		t.Fatalf("BuildTLCPConfig: %v", err)
+		t.Fatalf("BuildConfig: %v", err)
 	}
 
 	if cfg.SignCertificate == nil {
@@ -140,7 +141,7 @@ func TestBlackBox_Cert_BuildTLCPConfig_Basic(t *testing.T) {
 }
 
 func TestBlackBox_Cert_BuildTLCPConfig_NoDualCert_Fails(t *testing.T) {
-	_, err := polluxCert.BuildTLCPConfig(polluxCert.TLCPProxyOptions{})
+	_, err := polluxCertTLCP.BuildConfig(polluxCertTLCP.Options{})
 	if err == nil {
 		t.Error("should fail without dual certificate")
 	}
@@ -154,14 +155,14 @@ func TestBlackBox_Cert_BuildTLCPConfig_ServerName(t *testing.T) {
 	encRoots := polluxCert.NewPool()
 	encRoots.AddCert(caCert)
 
-	cfg, err := polluxCert.BuildTLCPConfig(polluxCert.TLCPProxyOptions{
+	cfg, err := polluxCertTLCP.BuildConfig(polluxCertTLCP.Options{
 		Certificates: dual,
 		SignRoots:    signRoots,
 		EncRoots:     encRoots,
 		ServerName:   "tlcp.example.com",
 	})
 	if err != nil {
-		t.Fatalf("BuildTLCPConfig: %v", err)
+		t.Fatalf("BuildConfig: %v", err)
 	}
 
 	if cfg.ServerName != "tlcp.example.com" {
@@ -181,14 +182,14 @@ func TestBlackBox_Cert_BuildTLCPConfig_CipherSuites(t *testing.T) {
 		polluxTLCP.SuiteECDHE_SM2_SM4_GCM_SM3,
 	}
 
-	cfg, err := polluxCert.BuildTLCPConfig(polluxCert.TLCPProxyOptions{
+	cfg, err := polluxCertTLCP.BuildConfig(polluxCertTLCP.Options{
 		Certificates: dual,
 		SignRoots:    signRoots,
 		EncRoots:     encRoots,
 		CipherSuites: customSuites,
 	})
 	if err != nil {
-		t.Fatalf("BuildTLCPConfig: %v", err)
+		t.Fatalf("BuildConfig: %v", err)
 	}
 
 	if len(cfg.CipherSuites) != 1 {
@@ -207,13 +208,13 @@ func TestBlackBox_Cert_BuildTLCPConfig_DefaultCipherSuites(t *testing.T) {
 	encRoots := polluxCert.NewPool()
 	encRoots.AddCert(caCert)
 
-	cfg, err := polluxCert.BuildTLCPConfig(polluxCert.TLCPProxyOptions{
+	cfg, err := polluxCertTLCP.BuildConfig(polluxCertTLCP.Options{
 		Certificates: dual,
 		SignRoots:    signRoots,
 		EncRoots:     encRoots,
 	})
 	if err != nil {
-		t.Fatalf("BuildTLCPConfig: %v", err)
+		t.Fatalf("BuildConfig: %v", err)
 	}
 
 	if len(cfg.CipherSuites) == 0 {
@@ -232,7 +233,7 @@ func TestBlackBox_Cert_BuildTLCPConfig_ClientAuth(t *testing.T) {
 	clientCAs := polluxCert.NewPool()
 	clientCAs.AddCert(caCert)
 
-	cfg, err := polluxCert.BuildTLCPConfig(polluxCert.TLCPProxyOptions{
+	cfg, err := polluxCertTLCP.BuildConfig(polluxCertTLCP.Options{
 		Certificates: dual,
 		SignRoots:    signRoots,
 		EncRoots:     encRoots,
@@ -240,7 +241,7 @@ func TestBlackBox_Cert_BuildTLCPConfig_ClientAuth(t *testing.T) {
 		ClientCAs:    clientCAs,
 	})
 	if err != nil {
-		t.Fatalf("BuildTLCPConfig: %v", err)
+		t.Fatalf("BuildConfig: %v", err)
 	}
 
 	if cfg.ClientAuth != polluxTLCP.RequireAndVerifyClientCert {
@@ -248,29 +249,6 @@ func TestBlackBox_Cert_BuildTLCPConfig_ClientAuth(t *testing.T) {
 	}
 	if cfg.ClientCACertificates == nil {
 		t.Error("ClientCACertificates should be set")
-	}
-}
-
-func TestBlackBox_Cert_BuildTLCPConfig_MinVersion(t *testing.T) {
-	dual, caCert, _ := generateTLCPDualCert(t, "sign.test", "enc.test")
-
-	signRoots := polluxCert.NewPool()
-	signRoots.AddCert(caCert)
-	encRoots := polluxCert.NewPool()
-	encRoots.AddCert(caCert)
-
-	cfg, err := polluxCert.BuildTLCPConfig(polluxCert.TLCPProxyOptions{
-		Certificates: dual,
-		SignRoots:    signRoots,
-		EncRoots:     encRoots,
-		MinVersion:   tls.VersionTLS12,
-	})
-	if err != nil {
-		t.Fatalf("BuildTLCPConfig: %v", err)
-	}
-
-	if cfg.MinVersion != tls.VersionTLS12 {
-		t.Errorf("MinVersion: got %d, want %d", cfg.MinVersion, tls.VersionTLS12)
 	}
 }
 
@@ -282,13 +260,13 @@ func TestBlackBox_Cert_BuildTLCPConfig_RootCertificatesPreserved(t *testing.T) {
 	encRoots := polluxCert.NewPool()
 	encRoots.AddCert(caCert)
 
-	cfg, err := polluxCert.BuildTLCPConfig(polluxCert.TLCPProxyOptions{
+	cfg, err := polluxCertTLCP.BuildConfig(polluxCertTLCP.Options{
 		Certificates: dual,
 		SignRoots:    signRoots,
 		EncRoots:     encRoots,
 	})
 	if err != nil {
-		t.Fatalf("BuildTLCPConfig: %v", err)
+		t.Fatalf("BuildConfig: %v", err)
 	}
 
 	if len(cfg.SignRootCertificates) == 0 {
@@ -325,13 +303,13 @@ func TestBlackBox_Cert_BuildTLCPConfig_SeparateRoots(t *testing.T) {
 	encRoots := polluxCert.NewPool()
 	encRoots.AddCert(encCA)
 
-	cfg, err := polluxCert.BuildTLCPConfig(polluxCert.TLCPProxyOptions{
+	cfg, err := polluxCertTLCP.BuildConfig(polluxCertTLCP.Options{
 		Certificates: dual,
 		SignRoots:    signRoots,
 		EncRoots:     encRoots,
 	})
 	if err != nil {
-		t.Fatalf("BuildTLCPConfig: %v", err)
+		t.Fatalf("BuildConfig: %v", err)
 	}
 
 	if len(cfg.SignRootCertificates) != 1 {

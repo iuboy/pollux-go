@@ -5,23 +5,23 @@ import (
 	"fmt"
 )
 
-// CertificateEntry is one entry in a TLS 1.3 Certificate message: a DER-encoded
+// certificateEntry is one entry in a TLS 1.3 Certificate message: a DER-encoded
 // certificate followed by its per-entry extensions (RFC 8446 §4.4.2).
-type CertificateEntry struct {
+type certificateEntry struct {
 	Certificate []byte // DER-encoded X.509 certificate
-	Extensions  []Extension
+	Extensions  []extension
 }
 
-// CertificateMsg is the TLS 1.3 Certificate message (RFC 8446 §4.4.2). In the
+// certificateMsg is the TLS 1.3 Certificate message (RFC 8446 §4.4.2). In the
 // server-to-client direction CertificateRequestContext is empty.
-type CertificateMsg struct {
+type certificateMsg struct {
 	CertificateRequestContext []byte
-	CertificateList           []CertificateEntry
+	CertificateList           []certificateEntry
 }
 
-func (*CertificateMsg) msgType() uint8 { return HandshakeTypeCertificate }
+func (*certificateMsg) msgType() uint8 { return HandshakeTypeCertificate }
 
-func (m *CertificateMsg) marshalBody() ([]byte, error) {
+func (m *certificateMsg) marshalBody() ([]byte, error) {
 	if len(m.CertificateRequestContext) > 255 {
 		return nil, fmt.Errorf("tls13gm: Certificate context length %d exceeds 255", len(m.CertificateRequestContext))
 	}
@@ -32,7 +32,7 @@ func (m *CertificateMsg) marshalBody() ([]byte, error) {
 	// Build the certificate_list contents first to compute its 3-byte length.
 	list := make([]byte, 0, 256)
 	for _, e := range m.CertificateList {
-		if len(e.Certificate) == 0 || len(e.Certificate) > MaxHandshakeMessageLen {
+		if len(e.Certificate) == 0 || len(e.Certificate) > maxHandshakeMessageLen {
 			return nil, fmt.Errorf("tls13gm: certificate length %d invalid (cert_data must be 1..2^24-1)", len(e.Certificate))
 		}
 		clen := len(e.Certificate)
@@ -44,7 +44,7 @@ func (m *CertificateMsg) marshalBody() ([]byte, error) {
 		}
 		list = append(list, exts...)
 	}
-	if len(list) > MaxHandshakeMessageLen {
+	if len(list) > maxHandshakeMessageLen {
 		return nil, fmt.Errorf("tls13gm: certificate_list length %d exceeds maximum", len(list))
 	}
 	llen := len(list)
@@ -53,7 +53,7 @@ func (m *CertificateMsg) marshalBody() ([]byte, error) {
 	return out, nil
 }
 
-func (m *CertificateMsg) unmarshalBody(b []byte) error {
+func (m *certificateMsg) unmarshalBody(b []byte) error {
 	if len(b) < 1 {
 		return errors.New("tls13gm: Certificate truncated at context length")
 	}
@@ -85,7 +85,7 @@ func (m *CertificateMsg) unmarshalBody(b []byte) error {
 		if p+certLen > listEnd || certLen == 0 {
 			return fmt.Errorf("tls13gm: Certificate entry cert length %d out of range", certLen)
 		}
-		entry := CertificateEntry{Certificate: append([]byte(nil), b[p:p+certLen]...)}
+		entry := certificateEntry{Certificate: append([]byte(nil), b[p:p+certLen]...)}
 		p += certLen
 		exts, n, err := parseExtensions(b[p:listEnd])
 		if err != nil {

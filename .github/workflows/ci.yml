@@ -21,11 +21,21 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v6
-      - uses: actions/setup-go@v7
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
           go-version-file: go.mod
           cache: true
+      - name: go.mod / go.sum consistency
+        # A go.sum missing entries fails the build with an opaque "missing
+        # go.sum entry" error, and the vendored quic-go module keeps its own
+        # go.mod that must track the root module's dependency versions (root
+        # and fork tidy each other through their mutual `replace`). Fail early
+        # and print the exact diff instead. `tidy -diff` exits non-zero when
+        # tidy would change either file.
+        run: |
+          go mod tidy -diff
+          cd quic-go && go mod tidy -diff
       - name: Build
         run: go build ./...
       - name: go vet
@@ -45,8 +55,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v6
-      - uses: actions/setup-go@v7
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
           go-version-file: quic-go/go.mod
           cache: true
@@ -54,15 +64,18 @@ jobs:
       - name: Build & vet
         run: cd quic-go && go build ./... && go vet ./...
       - name: Test
-        run: cd quic-go && go test ./...
+        # -race, like the root module's test job: the GM handshake event timing
+        # and key-update logic under test run on the connection goroutine while
+        # application goroutines read ConnectionState / session tickets.
+        run: cd quic-go && go test -race ./...
 
   lint:
     name: Lint & Security
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v6
-      - uses: actions/setup-go@v7
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
           go-version-file: go.mod
           cache: true
@@ -83,9 +96,25 @@ jobs:
         # same exclusion staticcheck applies below, since gosec flags the
         # upstream unsafe calls (G103) in quic-go's Linux socket helpers
         # that we cannot change.
+        #
+        # gosec is pinned, and it is fed DIRECTORIES rather than module
+        # import paths: since v2.30.0 gosec treats an argument it cannot
+        # resolve as a filesystem path as "Skipping: … Path doesn't exist" and
+        # still exits 0. Feeding it `go list` import paths therefore scanned
+        # zero files while the step stayed green (and `-quiet` hid the
+        # Skipping lines). Without `-quiet` the run ends with a summary whose
+        # `Files:` count is asserted to be non-zero, so a silent no-op fails.
         run: |
-          go install github.com/securego/gosec/v2/cmd/gosec@latest
-          go list ./... | grep -v '/quic-go' | xargs gosec -exclude G104,G115,G304,G401,G402,G405,G501,G502,G505 -quiet
+          go install github.com/securego/gosec/v2/cmd/gosec@v2.30.0
+          dirs=$(go list ./... | grep -v '/quic-go' \
+            | sed -e 's#^github.com/iuboy/pollux-go$#.#' -e 's#^github\.com/iuboy/pollux-go/#./#')
+          out=$(printf '%s\n' "$dirs" | xargs gosec -exclude G104,G115,G304,G401,G402,G405,G501,G502,G505 2>&1) && rc=0 || rc=$?
+          plain=$(printf '%s\n' "$out" | sed -E $'s/\x1b\\[[0-9;]*m//g')
+          printf '%s\n' "$plain"
+          if printf '%s\n' "$plain" | grep -Eq '^[[:space:]]*Files[[:space:]]*:[[:space:]]*0$'; then
+            echo "gosec scanned 0 files — check the module path and gosec's CLI behaviour"; exit 1
+          fi
+          exit $rc
       - name: staticcheck
         # CI runs only the SA (correctness) checks. ST (style) checks are
         # skipped: protocol identifiers like TLS_SM4_GCM_SM3 / SuiteECDHE_SM2_*
@@ -93,8 +122,10 @@ jobs:
         # SA1019 is excluded because SM2 is a non-NIST curve unsupported by
         # crypto/ecdh, making the flagged elliptic/ecdsa APIs unavoidable. The
         # vendored quic-go/ fork is excluded (upstream code, PATCHES.md).
+        # staticcheck's import-path arguments ARE resolved as package patterns
+        # (unlike gosec's), so the import-path form stays correct here.
         run: |
-          go install honnef.co/go/tools/cmd/staticcheck@latest
+          go install honnef.co/go/tools/cmd/staticcheck@2026.2.2
           go list ./... | grep -v '/quic-go' | xargs staticcheck -checks 'SA*,-SA1019'
       - name: golangci-lint
         # Broader best-practice surface (errcheck, revive, gocritic, errorlint,
@@ -108,8 +139,13 @@ jobs:
         # designations; the vendored quic-go/ fork is upstream code). This job
         # exists because the security review found real defects (swallowed
         # errors, dead branches) that none of the above steps could catch.
+        #
+        # v2.15.0 runs under Go 1.26 (this job) and Go 1.27 alike; v2.13.2
+        # fails under 1.27 with typecheck errors, which made the pinned
+        # version unusable on a machine whose default toolchain is newer than
+        # go.mod's.
         run: |
-          go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.13.2
+          go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.15.0
           golangci-lint run --timeout 5m ./...
       - name: govulncheck
         # Known-vulnerability scan against the Go vulnerability database
@@ -119,6 +155,49 @@ jobs:
         # module (its own go.mod) and is NOT matched by ./..., matching the
         # gosec/staticcheck exclusion policy; its graph equals the root's
         # except for dev-only tooling.
+        #
+        # govulncheck is evaluated against the go.mod toolchain baseline
+        # (`go-version-file: go.mod`), so a stdlib advisory fixed in a newer
+        # patch release turns this step red until the go directive is bumped
+        # (as for GO-2026-6809 → 1.26.10 and GO-2026-6859 → 1.26.11).
         run: |
-          go install golang.org/x/vuln/cmd/govulncheck@latest
+          go install golang.org/x/vuln/cmd/govulncheck@v1.10.0
           govulncheck ./...
+
+  apidiff:
+    name: API diff (report only)
+    # Reports the exported-API changes a pull request introduces, as the job
+    # summary. Report only: breaking changes are allowed by the project's
+    # policy, but they MUST be listed in CHANGELOG — this output is that list.
+    # Behavioural changes (a signature that stays but starts rejecting an
+    # input, a wire-format change) are not visible here.
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          path: head
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          path: base
+          ref: ${{ github.event.pull_request.base.sha }}
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version-file: head/go.mod
+          cache: true
+      - name: apidiff
+        # apidiff -m -w must run inside the module it exports.
+        run: |
+          go install golang.org/x/exp/cmd/apidiff@v0.0.0-20261124000051-d6646c509b6d
+          (cd base && apidiff -m -w "$RUNNER_TEMP/base.json" github.com/iuboy/pollux-go)
+          (cd head && apidiff -m -w "$RUNNER_TEMP/head.json" github.com/iuboy/pollux-go)
+          {
+            echo '### Exported API changes'
+            echo ''
+            echo '```'
+            apidiff -m "$RUNNER_TEMP/base.json" "$RUNNER_TEMP/head.json" | grep -v '^Ignoring internal package' || true
+            echo '```'
+            echo ''
+            echo 'Report only: breaking changes are allowed by policy but must be listed in CHANGELOG. Behavioural changes are not visible here.'
+          } >> "$GITHUB_STEP_SUMMARY"

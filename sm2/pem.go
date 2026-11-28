@@ -64,11 +64,20 @@ func ParsePrivateKeyFromPEM(pemData []byte) (*PrivateKey, error) {
 		return nil, errNotSM2Key
 	}
 
-	// 尝试 EC PRIVATE KEY
-	if key, err := x509.ParseECPrivateKey(block.Bytes); err == nil {
-		if key.Curve == P256() {
+	// 尝试 EC PRIVATE KEY（SEC1）。先走 gmsm：标准库的 ParseECPrivateKey 不认识
+	// SM2 的曲线 OID，此前这个分支对 SEC1 编码的 SM2 私钥必然失败，最终报
+	// "no key found in PEM data"——而文档声称支持该格式。标准曲线的 SEC1 密钥
+	// 由标准库解出，随后被下面的曲线检查以 ErrNotSM2Key 拒绝（与此前一致）。
+	var ecKey *ecdsa.PrivateKey
+	if key, err := gmsmSMX509.ParseECPrivateKey(block.Bytes); err == nil {
+		ecKey = key
+	} else if key, err := x509.ParseECPrivateKey(block.Bytes); err == nil {
+		ecKey = key
+	}
+	if ecKey != nil {
+		if ecKey.Curve == P256() {
 			sm2Priv := new(gmsmSM2.PrivateKey)
-			if _, err := sm2Priv.FromECPrivateKey(key); err != nil {
+			if _, err := sm2Priv.FromECPrivateKey(ecKey); err != nil {
 				return nil, err
 			}
 			return sm2Priv, nil
@@ -106,6 +115,10 @@ func ParsePublicKeyFromPEM(pemData []byte) (*ecdsa.PublicKey, error) {
 }
 
 // WritePrivateKeyToPEM 将 SM2 私钥序列化为 PEM 格式 (PKCS#8)。
+//
+// 输出是**明文**私钥（"PRIVATE KEY" 块，无加密）。写入磁盘或其他持久介质前，
+// 用 keycrypt.MarshalEncryptedPrivateKey 加密；这个函数适用于只在内存或
+// 管道里传递的场合。
 func WritePrivateKeyToPEM(key *PrivateKey) ([]byte, error) {
 	if key == nil {
 		return nil, errors.New("sm2: private key is nil")

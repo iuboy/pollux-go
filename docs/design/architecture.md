@@ -30,17 +30,20 @@ pollux-go 是 **Go 语言国密（GM）算法与协议的集成工具包，不�
 
 ## 3. 传输与安全路线
 
-pollux-go 的传输栈均已达生产或互通可用，按是否使用国密分三类：
+pollux-go 的传输栈按是否使用国密分三类。成熟度并不相同，以
+[README](../../README.md)「安全状态」一节为准：路线 A 生产可用；路线 C 的
+TLS 握手层已与 Tongsuo 互通验证，QUIC 层为本项目自有实现；TLCP 仍是
+实验性实现，尚未通过独立安全审计。
 
 ### 路线 A — 标准 TLS 1.3 / QUIC（✅ 生产）
 
-基于 `crypto/tls` + `quic-go`，非国密。包：`quic`、`tls13`、`http`（TLS13 profile）。标准完备，Go 生态完全支持。
+基于 `crypto/tls` + `quic-go`，非国密。包：`quic`、`tls13`、`https`（TLS 1.3 profile）。标准完备，Go 生态完全支持。
 
 ### 路线 B — 应用层国密（✅ 生产）
 
 QUIC TLS 1.3 传输安全 + 应用层 SM2 证书认证、HMAC-SM3、SM4-GCM 负载加密。适合在不依赖传输层国密标准时使用国密算法。包：`sm2`/`sm3`/`sm4` 原语 + `sm2/envelope.go`。
 
-### 路线 C — RFC 8998 国密栈（✅ 互通已验证）
+### 路线 C — RFC 8998 国密栈（✅ 互通已验证，2026-06）
 
 `TLS_SM4_GCM_SM3`（0x00C6）+ SM3 transcript + HKDF-SM3 + SM2-SM3 签名 + curveSM2 + SM4-GCM QUIC 包保护。包：`tls13gm`（握手引擎 + 密码原语）、`quicgm`（RFC 9001 §5 packet protection + Listen/Dial/DialEarly 连接层）。Go `crypto/tls` 与 `quic-go` 上游不原生支持 RFC 8998，pollux-go 自带完整 `tls13gm` 握手引擎，并通过 vendored `quic-go/` fork 注入 GMCryptoSetup 驱动状态机。TLS 握手层已与 BabaSSL/Tongsuo 全场景互通（见 [互通矩阵](../security/interop-matrix.md)）。
 
@@ -50,7 +53,7 @@ QUIC TLS 1.3 传输安全 + 应用层 SM2 证书认证、HMAC-SM3、SM4-GCM 负�
 算法原语（封装 gmsm）
   sm2        SM2 签名 / 加密（C1C3C2/C1C2C3 + ASN.1/Plain 可选）/ 密钥交换
   sm3        SM3 哈希 / HMAC / KDF / HKDF
-  sm4        SM4 分组密码（GCM/CBC/CTR/CFB）+ GCM 高级封装（SealRandomNonce + 密钥清零）
+  sm4        SM4 分组密码（GCM/CBC/CTR/CMAC）+ GCM 高级封装（SealRandomNonce + 密钥清零）
   sm9        SM9 基于身份加密
   zuc        ZUC 序列密码
 
@@ -62,7 +65,7 @@ QUIC TLS 1.3 传输安全 + 应用层 SM2 证书认证、HMAC-SM3、SM4-GCM 负�
   tls        仅国密/TLS 套件 ID 与名称注册表
   tls13      标准 TLS 1.3 配置 builder
   quic       标准 QUIC（基于 quic-go）
-  http       TLS / TLCP / TLS1.3 HTTP 辅助（保守默认值）
+  https      TLS / TLCP / TLS1.3 HTTP 辅助（保守默认值）
 
 协议（国密 RFC 8998 栈）
   tls13gm    RFC 8998 TLS 1.3 GM 握手引擎 + 密码原语
@@ -70,12 +73,25 @@ QUIC TLS 1.3 传输安全 + 应用层 SM2 证书认证、HMAC-SM3、SM4-GCM 负�
   quic-go/   vendored fork：注入 GMCryptoSetup，让 quic-go 状态机跑 RFC 8998 握手
 
 协议（待审计）
-  tlcp       TLCP 1.1（GB/T 38636-2020，自研实现，参考开源实现重写）
+  tlcp       TLCP 1.1（GB/T 38636-2020，自研实现，参考开源实现重写）。实验性：
+             未经独立安全审计，也未做过与 Tongsuo/BabaSSL 的持续互通验证
+             （相关测试需要 Tongsuo 二进制，在 CI 上跳过）
+
+应用层
+  jwt        JWT 签发与校验（SM2-SM3 / ES256 / HS256 / HS512）
+  jwks       RFC 7517 JWK / JWK Set 发布
+  pwHash     PHC 口令哈希（argon2id / PBKDF2-SM3）
+  kdf        与哈希无关的 PBKDF2（SM3 或 SHA-256）
+  aes        AES-256-GCM 便捷封装（sm4 的国际算法对应物）
+  keycrypt   私钥加密落盘（PKCS#8 PBES2）与密钥生成器
+  sshca      SSH CA（证书签发 / 校验 / KRL 生成）
+  kmc        双证书密钥托管抽象（LocalKMC 仅限开发）
 
 基础设施
   gmstd                GM/T 标准辅助函数
   internal/memsecure   密钥材料安全清零（防编译器优化）
   internal/panicsafe   panic 安全辅助
+  internal/curveid     按域参数识别曲线（SM2 / P-256），jwt、jwks、https 共用
 ```
 
 ## 5. 关键设计约束
@@ -86,6 +102,10 @@ QUIC TLS 1.3 传输安全 + 应用层 SM2 证书认证、HMAC-SM3、SM4-GCM 负�
 4. **TLCP 在独立审计前保持 EXPERIMENTAL**——自研 TLCP 协议栈未审计，不应暴露于不可信网络。
 5. **不误导**——README 与 package doc 不宣称 crypto/tls 不具备的能力，experimental 能力明确标记。
 6. **smx509 验证不做 leaf-as-root fallback**——CertPool 保留 raw DER，不从 `Subjects()` 反推证书。
+7. **证书验证 fail-closed**——受信链上有无法强制执行的名称约束（如带主机位的 CIDR）时，
+   `smx509.Verify` 直接拒绝（`ErrUnsupportedNameConstraint`），两条验证路径都适用；
+   路线 C 只接受全链 SM2-with-SM3 签名；证书固定按 `crypto/tls` 的写法表达
+   （`InsecureSkipVerify` + fail-closed 的 `VerifyPeerCertificate`），回调只做追加检查。
 
 ## 6. 标准依据
 

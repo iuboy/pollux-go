@@ -20,9 +20,11 @@ const (
 	krlCertSectionSerialRange = 0x21
 )
 
-// BuildKRL 生成 KRL 二进制。caKeyWire 为对应 CA 公钥的 SSH wire 序列化
-// （cert.Key.Marshal()）；serials 为被吊销的证书序号列表（去重/忽略 0）。
-// caKeyWire 为空表示适用于所有 CA（宽松，不推荐）。
+// BuildKRL 生成 KRL 二进制。caKeyWire 为签发这些证书的 CA 公钥的 SSH wire
+// 序列化（`caPublicKey.Marshal()`）——KRL 的 CERTIFICATES 节按签发 CA 归档
+// 吊销记录，传证书里被签的公钥（cert.Key.Marshal()）会让整张 KRL 对不上
+// 任何 CA，其中的吊销全部不生效。serials 为被吊销的证书序号列表（去重/
+// 忽略 0）。caKeyWire 为空表示适用于所有 CA（宽松，不推荐）。
 func BuildKRL(caKeyWire []byte, serials []uint64, comment string) ([]byte, error) {
 	// 预校验 CA wire 格式:结构非法的 KRL 会被 OpenSSH 整体拒收,而 sshd 的
 	// auth_key_is_revoked 对 KRL 解析错误的处理是拒绝所有密钥——一次

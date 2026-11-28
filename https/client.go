@@ -186,6 +186,14 @@ func NewClient(opts *ClientOptions) (*http.Client, error) {
 		if len(via) >= maxRedirects {
 			return fmt.Errorf("pollux/https: stopped after %d redirects", maxRedirects)
 		}
+		// A redirect away from https sends the request's headers to the new
+		// target in the clear. net/http only withholds Authorization, Cookie
+		// and WWW-Authenticate on a cross-domain redirect; anything else a
+		// caller attached is forwarded. Refuse the downgrade unless the caller
+		// allowed it.
+		if !opts.AllowPlaintextRedirect && req.URL.Scheme != "https" && via[len(via)-1].URL.Scheme == "https" {
+			return fmt.Errorf("pollux/https: refusing redirect from https to plaintext %q (ClientOptions.AllowPlaintextRedirect)", req.URL.Scheme)
+		}
 		return nil
 	}
 

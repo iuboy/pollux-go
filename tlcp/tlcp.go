@@ -105,12 +105,6 @@ type Config struct {
 	// InsecureSkipVerify skip certificate verification (for testing only)
 	InsecureSkipVerify bool
 
-	// MinVersion minimum TLS version
-	MinVersion uint16
-
-	// MaxVersion maximum TLS version
-	MaxVersion uint16
-
 	// SessionCache is the session-resumption store (see [SessionCache] and
 	// [NewLRUSessionCache]). When set, the client caches sessions keyed by
 	// server identity (SNI when configured) and offers resumption on later
@@ -136,8 +130,6 @@ func NewConfig() *Config {
 		Version:            Version11,
 		ClientAuth:         NoClientCert,
 		CipherSuites:       DefaultCipherSuites(),
-		MinVersion:         tls.VersionTLS12,
-		MaxVersion:         tls.VersionTLS12,
 		InsecureSkipVerify: false,
 	}
 }
@@ -502,8 +494,6 @@ func (c *Config) Clone() *Config {
 		ServerName:         c.ServerName,
 		ClientAuth:         c.ClientAuth,
 		InsecureSkipVerify: c.InsecureSkipVerify,
-		MinVersion:         c.MinVersion,
-		MaxVersion:         c.MaxVersion,
 	}
 
 	if c.SignCertificate != nil {

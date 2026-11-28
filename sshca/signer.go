@@ -16,10 +16,15 @@ import (
 	"golang.org/x/crypto/ssh"
 )
 
-// criticalOptionForceCommand 是 user 证书唯一允许的非 source-address
-// critical option（PROTOCOL.certkeys）；签发白名单与 ValidateCertificate
-// 校验共用。
-const criticalOptionForceCommand = "force-command"
+const (
+	// criticalOptionForceCommand 是 user 证书允许的 critical option 之一，
+	// 另一个是 criticalOptionSourceAddress。签发白名单与 ValidateCertificate
+	// 校验共用。
+	criticalOptionForceCommand = "force-command"
+	// criticalOptionSourceAddress 把证书限定到指定的源地址（逗号分隔的
+	// CIDR 列表）。语义由 sshd 在连接时强制执行；签发端与验证端只校验语法。
+	criticalOptionSourceAddress = "source-address"
+)
 
 // AllowedKeyTypes 是被签公钥与 CA 密钥的类型白名单，同时约束
 // NewCertificateSigner 的 CA 密钥与 CertificateRequest.Key。
@@ -239,8 +244,10 @@ func (s *CertificateSigner) validateRequest(req *CertificateRequest) error {
 		return err
 	}
 
-	if req.KeyID == "" {
-		return fmt.Errorf("密钥 ID 不能为空")
+	// Key ID 进 sshd 的 auth.log 与签发方的审计日志，签发边界校验字符与长度
+	// （此前只要求非空：换行、ESC 序列、64 KiB 的 ID 都能入证）。
+	if err := ValidateKeyID(req.KeyID); err != nil {
+		return err
 	}
 
 	if err := ValidatePrincipals(req.ValidPrincipals); err != nil {
@@ -273,7 +280,18 @@ func (s *CertificateSigner) validateRequest(req *CertificateRequest) error {
 // sshd 拒收的证书）：仅接受 force-command（值非空）与 source-address
 // （通过 ValidateSourceAddresses，含 Permissions==nil 时请求自带的情况），
 // 未知名称一律拒绝。
+//
+// host 证书不接受任何 critical option，source-address 也不例外：
+// ValidateCertificate 对带 critical option 的 host 证书一律拒绝。此前 host
+// 签名器会把 Permissions.SourceAddresses 原样写进证书。
 func (s *CertificateSigner) buildCriticalOptions(req *CertificateRequest) (map[string]string, error) {
+	if s.certType == HostCert {
+		if len(req.CriticalOptions) > 0 || (req.Permissions != nil && len(req.Permissions.SourceAddresses) > 0) {
+			return nil, errors.New("host 证书不允许携带 critical option（含 source-address），拒绝签发")
+		}
+		return map[string]string{}, nil
+	}
+
 	options := make(map[string]string)
 
 	for _, opt := range req.CriticalOptions {
@@ -282,7 +300,7 @@ func (s *CertificateSigner) buildCriticalOptions(req *CertificateRequest) (map[s
 			if opt.Value == "" {
 				return nil, errors.New("force-command 值不能为空")
 			}
-		case "source-address":
+		case criticalOptionSourceAddress:
 			if err := ValidateSourceAddresses(splitCommaList(opt.Value)); err != nil {
 				return nil, fmt.Errorf("source-address 值非法: %w", err)
 			}
@@ -297,7 +315,7 @@ func (s *CertificateSigner) buildCriticalOptions(req *CertificateRequest) (map[s
 		if err := ValidateSourceAddresses(req.Permissions.SourceAddresses); err != nil {
 			return nil, err
 		}
-		options["source-address"] = joinAddresses(req.Permissions.SourceAddresses)
+		options[criticalOptionSourceAddress] = joinAddresses(req.Permissions.SourceAddresses)
 	}
 
 	return options, nil
@@ -463,14 +481,14 @@ func (a *sshAuthority) CreateHostCertificateRequest(keyID string, publicKey ssh.
 	}, nil
 }
 
-// ValidateCertificate 验证证书的基础完整性：签名 CA 公钥与本服务持有的 CA 公钥
-// 字节一致 + 有效期窗口。此前仅比较 SignatureKey.Type()（类型名字符串）——
-// 任何同类型 CA 签发的证书都会通过，伪造 CA 也无法被发现。
+// ValidateCertificate 验证一张 SSH 证书：签名 CA 必须是本服务持有的 CA（公钥
+// 字节一致），且通过 ssh.CertChecker 的完整校验——CA 签名、critical option、
+// 有效期、吊销——再做本包自己的 critical option 白名单与值校验。
 //
-// 注：完整的密码学签名验证应使用 ssh.CertChecker.CheckCert（x/crypto/ssh 内部
-// 用 bytesForSigning，未导出）。本方法已接线到 /console/ssh/Validate；
-// 后续加固方向是改用 CertChecker 做完整验证（含 principals / critical options）。
-// 当前先做字节级 CA 匹配。
+// principal 匹配不在此列（授权由 SSH 服务端按连接主体判定），见下方
+// principalArg。此前的两个缺陷已修：只比较 SignatureKey.Type()（任何同类型
+// CA 签发的证书都通过），以及跳过签名验证（伪造证书只要把 SignatureKey
+// 填成本 CA 公钥即可）。
 func (a *sshAuthority) ValidateCertificate(cert *ssh.Certificate) error {
 	if cert == nil {
 		return errors.New("证书不能为空")
@@ -518,7 +536,13 @@ func (a *sshAuthority) ValidateCertificate(cert *ssh.Certificate) error {
 	if len(cert.ValidPrincipals) > 0 {
 		principalArg = cert.ValidPrincipals[0]
 	}
-	checker.SupportedCriticalOptions = []string{criticalOptionForceCommand}
+	// CheckCert 只放行 SupportedCriticalOptions 里列出的 critical option。
+	// source-address 必须列入：它的值在下方校验，语义由 sshd 在连接时按源
+	// 地址强制执行——x/crypto 自己的服务端认证路径（CertChecker.Authenticate）
+	// 同样是在调用 CheckCert 前把它追加进去的。此前漏列：CA 经自己的请求
+	// 构造器签出的、带 source-address 的用户证书过不了本验证，下方那段值
+	// 校验对它永远走不到。
+	checker.SupportedCriticalOptions = []string{criticalOptionForceCommand, criticalOptionSourceAddress}
 	if a.isRevoked != nil {
 		checker.IsRevoked = a.isRevoked
 	}
@@ -556,7 +580,7 @@ func (a *sshAuthority) ValidateCertificate(cert *ssh.Certificate) error {
 				if len(raw) == 0 {
 					return errors.New("force-command 值不能为空")
 				}
-			case "source-address":
+			case criticalOptionSourceAddress:
 				if err := ValidateSourceAddresses(splitCommaList(raw)); err != nil {
 					return fmt.Errorf("source-address 值非法: %w", err)
 				}

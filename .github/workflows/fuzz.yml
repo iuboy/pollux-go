@@ -1,0 +1,66 @@
+name: Fuzz
+
+# Runs the fuzz targets for real. The regular CI only executes their seed
+# corpora (`go test` runs every Fuzz function over its seeds); here each
+# target is fuzzed for a fixed budget on a nightly schedule or on demand.
+#
+# When the fuzzer finds a crashing input, `go test` writes it to
+# <package>/testdata/fuzz/<target>/ inside the workspace. The artifact upload
+# publishes that directory; copy the file into the same path locally and run
+# `go test -run='Fuzz<Name>/<hash>' ./<package>/` to reproduce.
+
+on:
+  schedule:
+    - cron: '17 3 * * *' # nightly, 03:17 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fuzz-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  fuzz:
+    name: ${{ matrix.package }}/${{ matrix.target }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { package: tls13gm, target: FuzzHandshakeMessageUnmarshal }
+          - { package: tls13gm, target: FuzzClientHelloExtensions }
+          - { package: tls13gm, target: FuzzServerHandleClientHello }
+          - { package: tls13gm, target: FuzzDecryptSessionTicket }
+          - { package: tls13gm, target: FuzzParseTicketPlaintext }
+          - { package: smx509, target: FuzzParseCertificate }
+          - { package: smx509, target: FuzzDecryptPrivateKey }
+          - { package: tlcp, target: FuzzHandshakeUnmarshal }
+          - { package: tlcp, target: FuzzCBCRecordDecrypt }
+          - { package: tlcp, target: FuzzAEADRecordDecrypt }
+          - { package: tlcp, target: FuzzExtractPadding }
+          - { package: tlcp, target: FuzzSM2ASN1SequenceLength }
+          - { package: quicgm, target: FuzzReadVarint }
+          - { package: quicgm, target: FuzzDecodePacketNumber }
+          - { package: quicgm, target: FuzzOpenHandshakePacket }
+          - { package: quicgm, target: FuzzOpen1RTTPacket }
+          - { package: quicgm, target: FuzzReadCryptoFrame }
+          - { package: quicgm, target: FuzzRemoveHeaderProtection }
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Fuzz
+        # 60s per target × 18 targets, each on its own runner.
+        run: go test -run='^$' -fuzz='^${{ matrix.target }}$' -fuzztime=60s ./${{ matrix.package }}/
+      - name: Upload crashing inputs
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: fuzz-${{ matrix.target }}
+          path: ${{ matrix.package }}/testdata/fuzz/
+          if-no-files-found: ignore

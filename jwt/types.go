@@ -14,6 +14,9 @@ const (
 	AlgHS256 Algorithm = "HS256"
 	// AlgHS512 is HMAC-SHA-512 (RFC 7519 / RFC 2104). Symmetric.
 	AlgHS512 Algorithm = "HS512"
+	// AlgES256 is ECDSA over P-256 with SHA-256 (RFC 7518 §3.4).
+	// Asymmetric; the international counterpart to AlgSM2SM3.
+	AlgES256 Algorithm = "ES256"
 	// AlgSM2SM3 is SM2 with SM3 prehash per GM/T 0009-2012. Asymmetric.
 	// Used as the JWT "alg" header value for GM tokens.
 	AlgSM2SM3 Algorithm = "SM2SM3"
@@ -67,6 +70,11 @@ type Verifier interface {
 	// non-pointer value (MyClaims{}) leaves v unpopulated and returns no
 	// explicit error — claims silently stay zero. The pointer requirement
 	// matches golang-jwt/jwt/v5's ParseWithClaims contract.
+	//
+	// Claim validation beyond the signature and alg checks is golang-jwt's
+	// default. The package doc lists the three lenient behaviors (a quoted
+	// NumericDate, an unchecked iat, a repeated member name) that a caller
+	// needing stricter semantics must validate itself.
 	Verify(tokenString string, v Claims) error
 }
 

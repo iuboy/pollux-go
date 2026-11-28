@@ -21,6 +21,16 @@ var ErrInvalidSM2Key = errors.New("jwt/sm2sm3: key must be *sm2.PrivateKey (sign
 
 // init registers the SM2-SM3 signing method with golang-jwt so its parser
 // can dispatch tokens carrying alg="SM2SM3".
+//
+// golang-jwt keeps one process-wide registry, so importing this package
+// changes it for every golang-jwt user in the process, not only this
+// package's own Sign and Parse: a parser there no longer turns an "SM2SM3"
+// token away as "signing method (alg) is unavailable" but looks up a key for
+// it. Nothing is accepted that was not before — the signature is still
+// checked against the key the caller's key function returns, and a P-256 key
+// fails that check (TestSM2SM3_VerifyRejectsP256Key) — but a parser that
+// means to accept a fixed set of algorithms has to say so with
+// jwt.WithValidMethods rather than rely on the algorithm being unknown.
 func init() {
 	jwt.RegisterSigningMethod(string(AlgSM2SM3), func() jwt.SigningMethod {
 		return SigningMethodSM2SM3

@@ -14,18 +14,12 @@ import (
 	"github.com/quic-go/quic-go/internal/monotime"
 	"github.com/quic-go/quic-go/internal/protocol"
 	"github.com/quic-go/quic-go/internal/qerr"
+	"github.com/quic-go/quic-go/internal/utils"
 )
 
 // gmFirstKeyUpdateInterval mirrors quic-go's FirstKeyUpdateInterval: the packet
 // count after which the first key update is initiated (exercises the mechanism).
 const gmFirstKeyUpdateInterval uint64 = 100
-
-// gmApproximatePTO substitutes the PTO estimate used by upstream's
-// startKeyDropTimer (3 × rttStats.PTO). The GM AEAD has no rttStats injection;
-// 1s is a conservative upper bound on real-path PTOs, so the previous-phase
-// keys are retained at least as long as RFC 9001 §6.1 requires while still
-// bounding their lifetime (previously: retained forever).
-const gmApproximatePTO = time.Second
 
 // gmAEADInvalidPacketLimit is the AEAD integrity limit for SM4-GCM
 // (128-bit authentication tag): the maximum number of packets that may fail
@@ -66,6 +60,11 @@ type gmUpdatableAEAD struct {
 	invalidPacketLimit uint64
 
 	handshakeConfirmed bool
+
+	// rttStats is the connection's RTT statistics: the previous key phase's
+	// receive keys are kept for 3 × its PTO (RFC 9001 §6.1), as upstream's
+	// updatableAEAD does. Nil until GMCryptoSetup.SetRTTStats supplies them.
+	rttStats *utils.RTTStats
 }
 
 var (
@@ -359,10 +358,22 @@ func (u *gmUpdatableAEAD) Open(dst, src []byte, rcvTime monotime.Time, pn protoc
 }
 
 // startKeyDropTimer schedules dropping the previous-phase receive keys
-// (RFC 9001 §6.1: 3×PTO after the update is proven). See gmApproximatePTO for
-// the PTO substitution.
+// (RFC 9001 §6.1: 3×PTO after the update is proven).
 func (u *gmUpdatableAEAD) startKeyDropTimer(now monotime.Time) {
-	u.prevRcvKMExpiry = now.Add(3 * gmApproximatePTO)
+	u.prevRcvKMExpiry = now.Add(3 * u.pto())
+}
+
+// pto is the probe timeout the previous key phase is retained for: the
+// connection's own, or — without RTT statistics — the estimate upstream uses
+// before any measurement. A fixed 1s used to stand in for it, which kept the
+// keys longer than needed on fast paths and, on a path with a PTO above
+// 333ms, dropped them before RFC 9001 §6.1 allows: a packet sent before a key
+// update and arriving late then stopped decrypting.
+func (u *gmUpdatableAEAD) pto() time.Duration {
+	if u.rttStats == nil {
+		return 2 * utils.DefaultInitialRTT
+	}
+	return u.rttStats.PTO(true)
 }
 
 // decryptionFailed records an AEAD authentication failure. RFC 9001 §6.6:

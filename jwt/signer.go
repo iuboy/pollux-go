@@ -2,7 +2,6 @@ package jwt
 
 import (
 	"crypto/ecdsa"
-	"crypto/elliptic"
 	"errors"
 	"fmt"
 	"reflect"
@@ -11,6 +10,7 @@ import (
 
 	"github.com/golang-jwt/jwt/v5"
 
+	"github.com/iuboy/pollux-go/internal/curveid"
 	"github.com/iuboy/pollux-go/internal/memsecure"
 	"github.com/iuboy/pollux-go/sm2"
 )
@@ -229,28 +229,6 @@ type sm2SignerVerifier struct {
 // construction instead of failing per-Sign/Verify.
 var ErrInvalidSM2Curve = errors.New("jwt/sm2sm3: key is not on the SM2 P-256 curve")
 
-// isSM2Curve reports whether c is the SM2 P-256 curve. The comparison matches
-// by named curve parameters (P/N/B/Gx/Gy) rather than interface equality:
-// gmsm and stdlib may expose distinct *elliptic.CurveParams-backed instances
-// for the same curve, so == on the Curve interface is unreliable. This
-// mirrors the comparison in https.DetectMode, kept local to avoid an import
-// cycle on the https package.
-func isSM2Curve(c elliptic.Curve) bool {
-	want := sm2.P256().Params()
-	if c == nil || want == nil {
-		return false
-	}
-	got := c.Params()
-	if got == nil {
-		return false
-	}
-	return got.P.Cmp(want.P) == 0 &&
-		got.N.Cmp(want.N) == 0 &&
-		got.B.Cmp(want.B) == 0 &&
-		got.Gx.Cmp(want.Gx) == 0 &&
-		got.Gy.Cmp(want.Gy) == 0
-}
-
 // NewSM2SM3 constructs an SM2-SM3 SignerVerifier.
 //
 // For signing, priv MUST be non-nil. For verifying, pub MUST be non-nil.
@@ -274,10 +252,10 @@ func NewSM2SM3(priv *sm2.PrivateKey, pub *ecdsa.PublicKey, issuer string) (Signe
 	if priv == nil && pub == nil {
 		return nil, errors.New("jwt: NewSM2SM3 requires at least one of priv/pub")
 	}
-	if priv != nil && !isSM2Curve(priv.Curve) {
+	if priv != nil && !curveid.IsSM2(priv.Curve) {
 		return nil, fmt.Errorf("%w: private key curve", ErrInvalidSM2Curve)
 	}
-	if pub != nil && !isSM2Curve(pub.Curve) {
+	if pub != nil && !curveid.IsSM2(pub.Curve) {
 		return nil, fmt.Errorf("%w: public key curve", ErrInvalidSM2Curve)
 	}
 	return &sm2SignerVerifier{algo: AlgSM2SM3, priv: priv, pub: pub, issuer: issuer}, nil
@@ -343,23 +321,25 @@ func (s *sm2SignerVerifier) Verify(tokenString string, v Claims) error {
 	return nil
 }
 
-// Zeroize clears the SM2 private key scalar held by the SignerVerifier.
+// Zeroize clears the SM2 private key scalar held by the SignerVerifier: every
+// limb of the backing array is overwritten and the Int is set to zero, so the
+// key can no longer be used to sign and the scalar is no longer readable
+// through it.
 //
-// NOTE: math/big.Int does not expose its internal nat words, so a fully secure
-// overwrite of the backing array is not possible from outside the type. The
-// previous implementation called memsecure.ZeroBytes(s.priv.D.Bytes()), but
-// D.Bytes() returns a FRESH copy of the scalar — zeroing that copy left the
-// actual private key intact (a silent no-op). SetInt64(0) at least zeroes the
-// logical scalar value so the key is no longer usable or directly readable.
-// This matches the best-effort convention Go's crypto/ecdsa itself documents
-// for big.Int-backed keys. For keys requiring stronger guarantees, callers
-// should keep the raw key bytes and zero those directly (see
-// sm2.PrivateKeyToBytesSecure).
+// Two earlier forms erased nothing. memsecure.ZeroBytes(s.priv.D.Bytes())
+// zeroed a FRESH copy of the scalar, and SetInt64(0) only truncates the limb
+// slice to length 0 — math/big's representation of zero — leaving the words in
+// the backing array. memsecure.ZeroInt reaches that array through Bits().
+//
+// Still out of reach: gmsm's sm2.PrivateKey caches (d+1)^-1 mod n on first use
+// in a signature (inverseOfKeyPlus1, unexported), from which the key is
+// recoverable. It lives until the object is collected. For stronger guarantees
+// keep the raw key bytes and zero those directly (see sm2.PrivateKeyToBytesSecure).
 func (s *sm2SignerVerifier) Zeroize() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.priv != nil && s.priv.D != nil {
-		s.priv.D.SetInt64(0)
+		memsecure.ZeroInt(s.priv.D)
 	}
 	s.zeroized = true
 }
@@ -404,4 +384,134 @@ func IssueWithExpiry(sv Signer, subject, issuer string, ttl time.Duration) (stri
 		ExpiresAt: jwt.NewNumericDate(now.Add(ttl)),
 	}
 	return sv.Sign(&claims)
+}
+
+// ecdsaSignerVerifier implements [SignerVerifier] for ES256 (RFC 7518 §3.4:
+// ECDSA over the P-256 curve with SHA-256). It is the international
+// counterpart to the SM2-SM3 signer: both are asymmetric, both publish a
+// public key that third parties can verify with, and both reject any token
+// whose alg header does not match (see Verify).
+//
+// Concurrency: safe for concurrent use (same lock shape as
+// hmacSignerVerifier / sm2SignerVerifier). Zeroize takes the write lock and
+// drops the private-key reference; Sign/Verify take a read lock so they never
+// observe a half-updated signer concurrently.
+type ecdsaSignerVerifier struct {
+	mu       sync.RWMutex
+	priv     *ecdsa.PrivateKey
+	pub      *ecdsa.PublicKey
+	issuer   string
+	audience string
+	zeroized bool
+}
+
+// ErrInvalidES256Curve is returned by [NewES256] when a supplied key is not
+// on the standard P-256 curve. Signing with, say, an SM2 key under the ES256
+// alg would produce tokens no ES256 verifier can validate (and vice versa),
+// so the mismatch is rejected fail-fast at construction instead of failing
+// per Sign/Verify.
+var ErrInvalidES256Curve = errors.New("jwt/es256: key is not on the standard P-256 curve")
+
+// NewES256 constructs an ES256 SignerVerifier (RFC 7518 §3.4).
+//
+// For signing, priv MUST be non-nil. For verifying, pub MUST be non-nil. A
+// single instance configured with both can sign and verify (typical for a
+// service that issues and later validates its own tokens). An instance with
+// only pub set is verify-only (a resource service validating tokens issued
+// by a central auth service).
+//
+// Both keys MUST be on the standard P-256 curve; keys on any other curve
+// (including the SM2 curve — use [NewSM2SM3] for that) are rejected with
+// [ErrInvalidES256Curve].
+//
+// Like NewSM2SM3, the signer ALIASES (does not copy) the caller's key
+// pointers; callers must not zero or otherwise mutate the passed keys while
+// the SignerVerifier is still live.
+func NewES256(priv *ecdsa.PrivateKey, pub *ecdsa.PublicKey, issuer string) (SignerVerifier, error) {
+	if priv == nil && pub == nil {
+		return nil, errors.New("jwt: NewES256 requires at least one of priv/pub")
+	}
+	if priv != nil && !curveid.IsP256(priv.Curve) {
+		return nil, fmt.Errorf("%w: private key curve", ErrInvalidES256Curve)
+	}
+	if pub != nil && !curveid.IsP256(pub.Curve) {
+		return nil, fmt.Errorf("%w: public key curve", ErrInvalidES256Curve)
+	}
+	return &ecdsaSignerVerifier{priv: priv, pub: pub, issuer: issuer}, nil
+}
+
+func (s *ecdsaSignerVerifier) Algorithm() Algorithm { return AlgES256 }
+
+// SetAudience configures the expected "aud" claim enforced during Verify. See
+// hmacSignerVerifier.SetAudience for semantics. Empty disables the check.
+func (s *ecdsaSignerVerifier) SetAudience(aud string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.audience = aud
+}
+
+func (s *ecdsaSignerVerifier) Sign(claims Claims) (string, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.zeroized {
+		return "", errKeyZeroized
+	}
+	if s.priv == nil {
+		return "", errors.New("jwt/es256: Sign called on a verify-only instance (priv is nil)")
+	}
+	token := jwt.NewWithClaims(jwt.SigningMethodES256, claims)
+	return token.SignedString(s.priv)
+}
+
+func (s *ecdsaSignerVerifier) Verify(tokenString string, v Claims) error {
+	if err := checkClaimsPtr(v); err != nil {
+		return err
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.zeroized {
+		return errKeyZeroized
+	}
+	if s.pub == nil {
+		return errors.New("jwt/es256: Verify called on a sign-only instance (pub is nil)")
+	}
+	parserOpts := []jwt.ParserOption{
+		jwt.WithExpirationRequired(),
+	}
+	if s.issuer != "" {
+		parserOpts = append(parserOpts, jwt.WithIssuer(s.issuer))
+	}
+	if s.audience != "" {
+		parserOpts = append(parserOpts, jwt.WithAudience(s.audience))
+	}
+	parsed, err := jwt.ParseWithClaims(tokenString, v, func(t *jwt.Token) (any, error) {
+		if t.Method.Alg() != jwt.SigningMethodES256.Alg() {
+			// See hmacSignerVerifier.Verify: do not leak the expected alg.
+			return nil, ErrAlgorithmMismatch
+		}
+		return s.pub, nil
+	}, parserOpts...)
+	if err != nil {
+		return err
+	}
+	if !parsed.Valid {
+		return jwt.ErrTokenInvalidClaims
+	}
+	return nil
+}
+
+// Zeroize makes the SignerVerifier stop holding the private key: Sign returns
+// errKeyZeroized afterwards, and the instance keeps no reference to the key.
+//
+// Unlike sm2SignerVerifier.Zeroize (which wipes the scalar's limbs), this does
+// not touch the key's big.Int at all. The
+// signer ALIASES the caller's key, and ecdsa.PrivateKey.D is deprecated since
+// Go 1.26 with no supported replacement for scalar zeroing — so the key
+// material stays the caller's to manage (see sm2.PrivateKeyToBytesSecure for
+// keys that need an erasable representation). Verify keeps working.
+func (s *ecdsaSignerVerifier) Zeroize() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.priv = nil
+	s.zeroized = true
 }

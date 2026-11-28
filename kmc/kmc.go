@@ -48,6 +48,11 @@ type EncryptionKeyPair struct {
 // LocalKMC is a local SM2-keygen placeholder implementation of Manager for
 // development and testing. Production deployments replace it with an
 // implementation backed by a real KMC device (SDF, GM/T 0018).
+//
+// It is no KMC at all: keys are generated in software, the plaintext private
+// key is handed to the caller, and nothing is retained — so every key it
+// issues leaves the "module" in the clear and the caller has to store that
+// plaintext itself to keep using the key. Do not deploy it.
 type LocalKMC struct{}
 
 // NewLocalKMC creates a LocalKMC.
@@ -117,14 +122,24 @@ func (k *LocalKMC) GenerateEncryptionKeyPair(_ context.Context, subject pkix.Nam
 		return nil, fmt.Errorf("kmc: generate SM2 key pair: %w", err)
 	}
 	// Key-material hygiene: zero the scalar and any intermediate DER on every
-	// failure path (the returned PrivateKeyPKCS8 copy is the caller's
-	// responsibility — see EncryptionKeyPair docs), matching the memsecure
-	// convention used across this module.
+	// failure path, and the scalar on success too — the PKCS#8 and the CSR
+	// are both built by then, so the software key object is never used again
+	// and would only linger in the heap as one more plaintext copy. (The
+	// returned PrivateKeyPKCS8 copy is the caller's responsibility — see
+	// EncryptionKeyPair docs.) This matches the memsecure convention used
+	// across this module.
+	//
+	// Incomplete by construction: gmsm's sm2.PrivateKey caches (d+1)^-1 mod n
+	// on first use in a signature (inverseOfKeyPlus1, unexported), from which
+	// the key is recoverable, and exposes no way to clear it. ZeroInt wipes
+	// every limb of the scalar itself; that cached value lives until the
+	// object is collected.
 	var privDER []byte
+	zeroScalar := func() {
+		memsecure.ZeroInt(priv.D)
+	}
 	fail := func(err error) (*EncryptionKeyPair, error) {
-		if priv.D != nil {
-			priv.D.SetInt64(0)
-		}
+		zeroScalar()
 		memsecure.ZeroBytes(privDER)
 		return nil, err
 	}
@@ -169,6 +184,9 @@ func (k *LocalKMC) GenerateEncryptionKeyPair(_ context.Context, subject pkix.Nam
 		Bytes: csrDER,
 	}))
 
+	// Success: drop the key object's scalar. privDER is handed to the caller
+	// and must stay intact — only the failure path zeroes it.
+	zeroScalar()
 	return &EncryptionKeyPair{
 		PrivateKeyPKCS8:  privDER,
 		EncryptionCSRPEM: csrPEM,

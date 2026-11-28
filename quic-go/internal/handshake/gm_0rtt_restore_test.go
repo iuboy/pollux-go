@@ -114,7 +114,7 @@ func TestGMCryptoSetup_Server0RTTRejectedOnParamsChange(t *testing.T) {
 	if newParams.ValidFor0RTT(oldParams) {
 		t.Fatal("test setup: lowered InitialMaxData must fail ValidFor0RTT")
 	}
-	identity, err := tls13gm.EncryptSessionTicketWithData(tek, psk, 0, 7200, oldParams.Marshal(protocol.PerspectiveServer))
+	identity, err := tls13gm.EncryptSessionTicketWithData(tek, psk, 0, 7200, oldParams.Marshal(protocol.PerspectiveServer), tls13gm.TicketBinding{ALPN: "echo"})
 	if err != nil {
 		t.Fatalf("EncryptSessionTicketWithData: %v", err)
 	}
@@ -144,7 +144,7 @@ func TestGMCryptoSetup_Server0RTTRejectedOnParamsChange(t *testing.T) {
 		NextProtos:        []string{"echo"},
 		SessionTicketKeys: func() [][]byte { return [][]byte{tek} },
 		AllowEarlyData:    true,
-		EarlyDataAcceptor: func([]byte, time.Duration) bool { return true },
+		EarlyDataAcceptor: func(psk, appData []byte, realAge time.Duration) bool { return true },
 	}, newParams, utils.DefaultLogger, protocol.Version1, true)
 	if err != nil {
 		t.Fatalf("NewGMCryptoSetupServer: %v", err)
@@ -168,7 +168,7 @@ func TestGMCryptoSetup_Server0RTTRejectedOnParamsChange(t *testing.T) {
 		NextProtos:        []string{"echo"},
 		SessionTicketKeys: func() [][]byte { return [][]byte{tek} },
 		AllowEarlyData:    true,
-		EarlyDataAcceptor: func([]byte, time.Duration) bool { return true },
+		EarlyDataAcceptor: func(psk, appData []byte, realAge time.Duration) bool { return true },
 	}, oldParams, utils.DefaultLogger, protocol.Version1, true)
 	if err != nil {
 		t.Fatalf("control NewGMCryptoSetupServer: %v", err)

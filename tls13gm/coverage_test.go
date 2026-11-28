@@ -14,18 +14,18 @@ import (
 
 // --- Key Schedule Tests (keyschedule.go) ---
 
-// mustEarlySecret wraps DeriveEarlySecret's (value, error) pair for call
+// mustEarlySecret wraps deriveEarlySecret's (value, error) pair for call
 // sites that only exercise the happy path.
 func mustEarlySecret(t *testing.T, ikm []byte) []byte {
 	t.Helper()
-	early, err := DeriveEarlySecret(ikm)
+	early, err := deriveEarlySecret(ikm)
 	if err != nil {
-		t.Fatalf("DeriveEarlySecret(%x): %v", ikm, err)
+		t.Fatalf("deriveEarlySecret(%x): %v", ikm, err)
 	}
 	return early
 }
 
-// TestDeriveEarlySecret tests DeriveEarlySecret with both zero and non-zero IKM.
+// TestDeriveEarlySecret tests deriveEarlySecret with both zero and non-zero IKM.
 func TestDeriveEarlySecret(t *testing.T) {
 	// No PSK → IKM is all zeros
 	early := mustEarlySecret(t, nil)
@@ -49,7 +49,7 @@ func TestDeriveEarlySecret(t *testing.T) {
 	// Determinism
 	early3 := mustEarlySecret(t, nil)
 	if !bytes.Equal(early, early3) {
-		t.Fatal("DeriveEarlySecret not deterministic with nil IKM")
+		t.Fatal("deriveEarlySecret not deterministic with nil IKM")
 	}
 }
 
@@ -58,7 +58,7 @@ func TestDeriveHandshakeSecret(t *testing.T) {
 	earlySecret := mustEarlySecret(t, nil)
 	sharedSecret := bytes.Repeat([]byte{0x42}, 32)
 
-	hs, err := DeriveHandshakeSecret(earlySecret, sharedSecret)
+	hs, err := deriveHandshakeSecret(earlySecret, sharedSecret)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -70,17 +70,17 @@ func TestDeriveHandshakeSecret(t *testing.T) {
 	}
 
 	// Determinism
-	hs2, err := DeriveHandshakeSecret(earlySecret, sharedSecret)
+	hs2, err := deriveHandshakeSecret(earlySecret, sharedSecret)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if !bytes.Equal(hs, hs2) {
-		t.Fatal("DeriveHandshakeSecret not deterministic")
+		t.Fatal("deriveHandshakeSecret not deterministic")
 	}
 
 	// Different shared secret → different handshake secret
 	sharedSecret2 := bytes.Repeat([]byte{0x43}, 32)
-	hs3, err := DeriveHandshakeSecret(earlySecret, sharedSecret2)
+	hs3, err := deriveHandshakeSecret(earlySecret, sharedSecret2)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -94,12 +94,12 @@ func TestDeriveMasterSecret(t *testing.T) {
 	earlySecret := mustEarlySecret(t, nil)
 	sharedSecret := bytes.Repeat([]byte{0x42}, 32)
 
-	hs, err := DeriveHandshakeSecret(earlySecret, sharedSecret)
+	hs, err := deriveHandshakeSecret(earlySecret, sharedSecret)
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	ms, err := DeriveMasterSecret(hs)
+	ms, err := deriveMasterSecret(hs)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -111,12 +111,12 @@ func TestDeriveMasterSecret(t *testing.T) {
 	}
 
 	// Determinism
-	ms2, err := DeriveMasterSecret(hs)
+	ms2, err := deriveMasterSecret(hs)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if !bytes.Equal(ms, ms2) {
-		t.Fatal("DeriveMasterSecret not deterministic")
+		t.Fatal("deriveMasterSecret not deterministic")
 	}
 }
 
@@ -156,7 +156,7 @@ func TestDeriveTrafficKeys(t *testing.T) {
 func TestDeriveFinishedKey(t *testing.T) {
 	trafficSecret := bytes.Repeat([]byte{0x55}, 32)
 
-	fk, err := DeriveFinishedKey(trafficSecret)
+	fk, err := deriveFinishedKey(trafficSecret)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -165,7 +165,7 @@ func TestDeriveFinishedKey(t *testing.T) {
 	}
 
 	// Determinism
-	fk2, err := DeriveFinishedKey(trafficSecret)
+	fk2, err := deriveFinishedKey(trafficSecret)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -179,7 +179,7 @@ func TestComputeFinishedVerifyData(t *testing.T) {
 	finishedKey := bytes.Repeat([]byte{0xAA}, 32)
 	transcriptHash := bytes.Repeat([]byte{0xBB}, 32)
 
-	verifyData, err := ComputeFinishedVerifyData(finishedKey, transcriptHash)
+	verifyData, err := computeFinishedVerifyData(finishedKey, transcriptHash)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -188,7 +188,7 @@ func TestComputeFinishedVerifyData(t *testing.T) {
 	}
 
 	// Determinism
-	verifyData2, err := ComputeFinishedVerifyData(finishedKey, transcriptHash)
+	verifyData2, err := computeFinishedVerifyData(finishedKey, transcriptHash)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -198,7 +198,7 @@ func TestComputeFinishedVerifyData(t *testing.T) {
 
 	// Different transcript hash → different verify_data
 	transcriptHash2 := bytes.Repeat([]byte{0xCC}, 32)
-	verifyData3, err := ComputeFinishedVerifyData(finishedKey, transcriptHash2)
+	verifyData3, err := computeFinishedVerifyData(finishedKey, transcriptHash2)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -207,7 +207,7 @@ func TestComputeFinishedVerifyData(t *testing.T) {
 	}
 
 	// Empty finished key should fail
-	_, err = ComputeFinishedVerifyData(nil, transcriptHash)
+	_, err = computeFinishedVerifyData(nil, transcriptHash)
 	if err == nil {
 		t.Fatal("expected error for empty finished key, got nil")
 	}
@@ -226,7 +226,7 @@ func TestDeriveResumptionPSK(t *testing.T) {
 	resMasterSecret := bytes.Repeat([]byte{0xDD}, 32)
 	ticketNonce := []byte("ticket-nonce-12345")
 
-	psk, err := DeriveResumptionPSK(resMasterSecret, ticketNonce)
+	psk, err := deriveResumptionPSK(resMasterSecret, ticketNonce)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -235,7 +235,7 @@ func TestDeriveResumptionPSK(t *testing.T) {
 	}
 
 	// Different nonce → different PSK
-	psk2, err := DeriveResumptionPSK(resMasterSecret, []byte("different-nonce"))
+	psk2, err := deriveResumptionPSK(resMasterSecret, []byte("different-nonce"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -248,17 +248,17 @@ func TestDeriveResumptionPSK(t *testing.T) {
 func TestDeriveResumptionMasterSecret(t *testing.T) {
 	// Full chain: early → handshake → master → resumption master
 	earlySecret := mustEarlySecret(t, nil)
-	hs, err := DeriveHandshakeSecret(earlySecret, bytes.Repeat([]byte{0x42}, 32))
+	hs, err := deriveHandshakeSecret(earlySecret, bytes.Repeat([]byte{0x42}, 32))
 	if err != nil {
 		t.Fatal(err)
 	}
-	ms, err := DeriveMasterSecret(hs)
+	ms, err := deriveMasterSecret(hs)
 	if err != nil {
 		t.Fatal(err)
 	}
 
 	transcriptHash := sm3.Sum([]byte("handshake transcript"))
-	resMaster, err := DeriveResumptionMasterSecret(ms, transcriptHash[:])
+	resMaster, err := deriveResumptionMasterSecret(ms, transcriptHash[:])
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -270,17 +270,17 @@ func TestDeriveResumptionMasterSecret(t *testing.T) {
 // TestDeriveExporterMasterSecret tests exporter master secret derivation.
 func TestDeriveExporterMasterSecret(t *testing.T) {
 	earlySecret := mustEarlySecret(t, nil)
-	hs, err := DeriveHandshakeSecret(earlySecret, bytes.Repeat([]byte{0x42}, 32))
+	hs, err := deriveHandshakeSecret(earlySecret, bytes.Repeat([]byte{0x42}, 32))
 	if err != nil {
 		t.Fatal(err)
 	}
-	ms, err := DeriveMasterSecret(hs)
+	ms, err := deriveMasterSecret(hs)
 	if err != nil {
 		t.Fatal(err)
 	}
 
 	transcriptHash := sm3.Sum([]byte("full transcript"))
-	expMaster, err := DeriveExporterMasterSecret(ms, transcriptHash[:])
+	expMaster, err := deriveExporterMasterSecret(ms, transcriptHash[:])
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -293,7 +293,7 @@ func TestDeriveExporterMasterSecret(t *testing.T) {
 
 // TestGenerateCurveSM2KeyPair tests SM2 key pair generation.
 func TestGenerateCurveSM2KeyPair(t *testing.T) {
-	key, err := GenerateCurveSM2KeyPair()
+	key, err := generateCurveSM2KeyPair()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -308,7 +308,7 @@ func TestGenerateCurveSM2KeyPair(t *testing.T) {
 	}
 
 	// Generate with explicit reader
-	key2, err := GenerateCurveSM2KeyPair()
+	key2, err := generateCurveSM2KeyPair()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -322,17 +322,17 @@ func TestGenerateCurveSM2KeyPair(t *testing.T) {
 // TestCurveSM2ECDHE tests ECDH shared secret computation.
 func TestCurveSM2ECDHE(t *testing.T) {
 	// Generate two key pairs
-	aliceKey, err := GenerateCurveSM2KeyPair()
+	aliceKey, err := generateCurveSM2KeyPair()
 	if err != nil {
 		t.Fatal(err)
 	}
-	bobKey, err := GenerateCurveSM2KeyPair()
+	bobKey, err := generateCurveSM2KeyPair()
 	if err != nil {
 		t.Fatal(err)
 	}
 
 	// Alice computes shared secret using her private key and Bob's public key
-	aliceShared, err := CurveSM2ECDHE(aliceKey, &bobKey.PublicKey)
+	aliceShared, err := curveSM2ECDHE(aliceKey, &bobKey.PublicKey)
 	if err != nil {
 		t.Fatalf("Alice ECDHE: %v", err)
 	}
@@ -341,7 +341,7 @@ func TestCurveSM2ECDHE(t *testing.T) {
 	}
 
 	// Bob computes shared secret using his private key and Alice's public key
-	bobShared, err := CurveSM2ECDHE(bobKey, &aliceKey.PublicKey)
+	bobShared, err := curveSM2ECDHE(bobKey, &aliceKey.PublicKey)
 	if err != nil {
 		t.Fatalf("Bob ECDHE: %v", err)
 	}
@@ -352,13 +352,13 @@ func TestCurveSM2ECDHE(t *testing.T) {
 	}
 
 	// Nil private key
-	_, err = CurveSM2ECDHE(nil, &bobKey.PublicKey)
+	_, err = curveSM2ECDHE(nil, &bobKey.PublicKey)
 	if err == nil {
 		t.Fatal("expected error for nil privateKey, got nil")
 	}
 
 	// Nil peer public key
-	_, err = CurveSM2ECDHE(aliceKey, nil)
+	_, err = curveSM2ECDHE(aliceKey, nil)
 	if err == nil {
 		t.Fatal("expected error for nil peerPublic, got nil")
 	}
@@ -369,18 +369,18 @@ func TestCurveSM2ECDHE(t *testing.T) {
 	if err != nil {
 		t.Fatalf("generate P-256 key: %v", err)
 	}
-	if _, err := CurveSM2ECDHE(aliceKey, &p256Key.PublicKey); err == nil {
+	if _, err := curveSM2ECDHE(aliceKey, &p256Key.PublicKey); err == nil {
 		t.Fatal("expected error for non-SM2 peer curve, got nil")
 	}
 }
 
 // TestCurveSM2Constants verifies the exported constants.
 func TestCurveSM2Constants(t *testing.T) {
-	if CurveSM2 != 0x0029 {
-		t.Fatalf("CurveSM2: got 0x%04x, want 0x0029", CurveSM2)
+	if curveSM2 != 0x0029 {
+		t.Fatalf("curveSM2: got 0x%04x, want 0x0029", curveSM2)
 	}
-	if CurveSM2KeySize != 65 {
-		t.Fatalf("CurveSM2KeySize: got %d, want 65", CurveSM2KeySize)
+	if curveSM2KeySize != 65 {
+		t.Fatalf("curveSM2KeySize: got %d, want 65", curveSM2KeySize)
 	}
 }
 
@@ -388,28 +388,28 @@ func TestCurveSM2Constants(t *testing.T) {
 
 // TestSignatureConstants verifies exported constants.
 func TestSignatureConstants(t *testing.T) {
-	if ServerCertificateVerifyContext != "TLS 1.3, server CertificateVerify" {
-		t.Fatalf("ServerCertificateVerifyContext: got %q", ServerCertificateVerifyContext)
+	if serverCertificateVerifyContext != "TLS 1.3, server CertificateVerify" {
+		t.Fatalf("serverCertificateVerifyContext: got %q", serverCertificateVerifyContext)
 	}
-	if ClientCertificateVerifyContext != "TLS 1.3, client CertificateVerify" {
-		t.Fatalf("ClientCertificateVerifyContext: got %q", ClientCertificateVerifyContext)
+	if clientCertificateVerifyContext != "TLS 1.3, client CertificateVerify" {
+		t.Fatalf("clientCertificateVerifyContext: got %q", clientCertificateVerifyContext)
 	}
-	if SM2IDTLS13KeyExchange != "TLSv1.3+GM+Cipher+Suite" {
-		t.Fatalf("SM2IDTLS13KeyExchange: got %q", SM2IDTLS13KeyExchange)
+	if sm2IDTLS13KeyExchange != "TLSv1.3+GM+Cipher+Suite" {
+		t.Fatalf("sm2IDTLS13KeyExchange: got %q", sm2IDTLS13KeyExchange)
 	}
-	if SM2IDCertificateVerify != "1234567812345678" {
-		t.Fatalf("SM2IDCertificateVerify: got %q", SM2IDCertificateVerify)
+	if sm2IDCertificateVerify != "1234567812345678" {
+		t.Fatalf("sm2IDCertificateVerify: got %q", sm2IDCertificateVerify)
 	}
 }
 
 // TestBuildCertificateVerifyInput tests the CertificateVerify content construction.
 func TestBuildCertificateVerifyInput(t *testing.T) {
-	context := ServerCertificateVerifyContext
+	context := serverCertificateVerifyContext
 	transcript := []byte("handshake messages")
 	transcriptHash := sm3.Sum(transcript)
 
-	// BuildCertificateVerifyInput takes the transcript HASH, not raw bytes.
-	input := BuildCertificateVerifyInput(context, transcriptHash[:])
+	// buildCertificateVerifyInput takes the transcript HASH, not raw bytes.
+	input := buildCertificateVerifyInput(context, transcriptHash[:])
 
 	// Must start with 64 spaces (0x20)
 	if len(input) != 64+len(context)+1+sm3.Size {
@@ -447,47 +447,47 @@ func TestSignAndVerifyCertificateVerify(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	context := ServerCertificateVerifyContext
+	context := serverCertificateVerifyContext
 	transcript := []byte("ClientHello...ServerHello...Certificate...")
 
-	sig, err := SignCertificateVerify(key, context, transcript)
+	sig, err := signCertificateVerify(key, context, transcript)
 	if err != nil {
-		t.Fatalf("SignCertificateVerify: %v", err)
+		t.Fatalf("signCertificateVerify: %v", err)
 	}
 	if len(sig) == 0 {
 		t.Fatal("signature is empty")
 	}
 
 	// Verify with correct params
-	if !VerifyCertificateVerify(&key.PublicKey, context, transcript, sig) {
-		t.Fatal("VerifyCertificateVerify failed for valid signature")
+	if !verifyCertificateVerify(&key.PublicKey, context, transcript, sig) {
+		t.Fatal("verifyCertificateVerify failed for valid signature")
 	}
 
 	// Wrong context must fail
-	if VerifyCertificateVerify(&key.PublicKey, ClientCertificateVerifyContext, transcript, sig) {
-		t.Fatal("VerifyCertificateVerify succeeded with wrong context")
+	if verifyCertificateVerify(&key.PublicKey, clientCertificateVerifyContext, transcript, sig) {
+		t.Fatal("verifyCertificateVerify succeeded with wrong context")
 	}
 
 	// Wrong transcript must fail
-	if VerifyCertificateVerify(&key.PublicKey, context, []byte("wrong"), sig) {
-		t.Fatal("VerifyCertificateVerify succeeded with wrong transcript")
+	if verifyCertificateVerify(&key.PublicKey, context, []byte("wrong"), sig) {
+		t.Fatal("verifyCertificateVerify succeeded with wrong transcript")
 	}
 
 	// Tampered signature must fail
 	tamperedSig := make([]byte, len(sig))
 	copy(tamperedSig, sig)
 	tamperedSig[0] ^= 0x01
-	if VerifyCertificateVerify(&key.PublicKey, context, transcript, tamperedSig) {
-		t.Fatal("VerifyCertificateVerify succeeded with tampered signature")
+	if verifyCertificateVerify(&key.PublicKey, context, transcript, tamperedSig) {
+		t.Fatal("verifyCertificateVerify succeeded with tampered signature")
 	}
 
 	// Nil public key
-	if VerifyCertificateVerify(nil, context, transcript, sig) {
-		t.Fatal("VerifyCertificateVerify succeeded with nil public key")
+	if verifyCertificateVerify(nil, context, transcript, sig) {
+		t.Fatal("verifyCertificateVerify succeeded with nil public key")
 	}
 
 	// Nil private key
-	_, err = SignCertificateVerify(nil, context, transcript)
+	_, err = signCertificateVerify(nil, context, transcript)
 	if err == nil {
 		t.Fatal("expected error for nil privateKey, got nil")
 	}
@@ -502,39 +502,39 @@ func TestSignAndVerifySM2SM3(t *testing.T) {
 
 	message := []byte("test message for SM2-SM3")
 
-	sig, err := SignSM2SM3(key, message)
+	sig, err := signSM2SM3(key, message)
 	if err != nil {
-		t.Fatalf("SignSM2SM3: %v", err)
+		t.Fatalf("signSM2SM3: %v", err)
 	}
 	if len(sig) == 0 {
 		t.Fatal("signature is empty")
 	}
 
 	// Verify with correct message
-	if !VerifySM2SM3(&key.PublicKey, message, sig) {
-		t.Fatal("VerifySM2SM3 failed for valid signature")
+	if !verifySM2SM3(&key.PublicKey, message, sig) {
+		t.Fatal("verifySM2SM3 failed for valid signature")
 	}
 
 	// Wrong message must fail
-	if VerifySM2SM3(&key.PublicKey, []byte("wrong message"), sig) {
-		t.Fatal("VerifySM2SM3 succeeded with wrong message")
+	if verifySM2SM3(&key.PublicKey, []byte("wrong message"), sig) {
+		t.Fatal("verifySM2SM3 succeeded with wrong message")
 	}
 
 	// Nil private key
-	_, err = SignSM2SM3(nil, message)
+	_, err = signSM2SM3(nil, message)
 	if err == nil {
 		t.Fatal("expected error for nil privateKey, got nil")
 	}
 
 	// Nil public key
-	if VerifySM2SM3(nil, message, sig) {
-		t.Fatal("VerifySM2SM3 succeeded with nil public key")
+	if verifySM2SM3(nil, message, sig) {
+		t.Fatal("verifySM2SM3 succeeded with nil public key")
 	}
 }
 
 // TestSM2SignatureWithRFC8998Identifier verifies that the signature uses the
 // correct SM2 identifier "TLSv1.3+GM+Cipher+Suite" per RFC 8998 §3.2.1.
-// A signature made via SignSM2SM3 must be verifiable with sm2.VerifyWithSM2
+// A signature made via signSM2SM3 must be verifiable with sm2.VerifyWithSM2
 // using the same identifier.
 func TestSM2SignatureWithRFC8998Identifier(t *testing.T) {
 	key, err := sm2.GenerateKey(rand.Reader)
@@ -543,19 +543,19 @@ func TestSM2SignatureWithRFC8998Identifier(t *testing.T) {
 	}
 
 	message := []byte("RFC 8998 compliance test")
-	sig, err := SignSM2SM3(key, message)
+	sig, err := signSM2SM3(key, message)
 	if err != nil {
 		t.Fatal(err)
 	}
 
 	// Verify with the explicit SM2 identifier via sm2.VerifyWithSM2
-	if !sm2.VerifyWithSM2(&key.PublicKey, []byte(SM2IDTLS13KeyExchange), message, sig) {
+	if !sm2.VerifyWithSM2(&key.PublicKey, []byte(sm2IDTLS13KeyExchange), message, sig) {
 		t.Fatal("signature not verifiable with RFC 8998 identifier via VerifyWithSM2")
 	}
 }
 
 // TestCertificateVerifyCrossVerify verifies that CertificateVerify signatures
-// made with SignCertificateVerify are verifiable with sm2.VerifyWithSM2
+// made with signCertificateVerify are verifiable with sm2.VerifyWithSM2
 // using the RFC 8998 identifier.
 func TestCertificateVerifyCrossVerify(t *testing.T) {
 	key, err := sm2.GenerateKey(rand.Reader)
@@ -563,19 +563,19 @@ func TestCertificateVerifyCrossVerify(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	context := ServerCertificateVerifyContext
+	context := serverCertificateVerifyContext
 	transcript := []byte("cross-verify transcript")
 
-	sig, err := SignCertificateVerify(key, context, transcript)
+	sig, err := signCertificateVerify(key, context, transcript)
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	// Reconstruct the message that SignCertificateVerify signed
-	message := BuildCertificateVerifyInput(context, transcript)
+	// Reconstruct the message that signCertificateVerify signed
+	message := buildCertificateVerifyInput(context, transcript)
 
 	// Verify using sm2.VerifyWithSM2 with the RFC 8998 identifier
-	if !sm2.VerifyWithSM2(&key.PublicKey, []byte(SM2IDTLS13KeyExchange), message, sig) {
+	if !sm2.VerifyWithSM2(&key.PublicKey, []byte(sm2IDTLS13KeyExchange), message, sig) {
 		t.Fatal("CertificateVerify signature not verifiable via sm2.VerifyWithSM2")
 	}
 }
@@ -592,13 +592,13 @@ func TestFullKeyScheduleWithFinished(t *testing.T) {
 
 	// 2. Handshake Secret (with simulated ECDHE shared secret)
 	sharedSecret := bytes.Repeat([]byte{0x42}, 32)
-	handshakeSecret, err := DeriveHandshakeSecret(earlySecret, sharedSecret)
+	handshakeSecret, err := deriveHandshakeSecret(earlySecret, sharedSecret)
 	if err != nil {
 		t.Fatal(err)
 	}
 
 	// 3. Server handshake traffic keys
-	serverHSTraffic, err := DeriveSecret(handshakeSecret, LabelServerHSTraffic, []byte("ClientHello...ServerHello"))
+	serverHSTraffic, err := deriveSecret(handshakeSecret, labelServerHSTraffic, []byte("ClientHello...ServerHello"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -608,24 +608,24 @@ func TestFullKeyScheduleWithFinished(t *testing.T) {
 	}
 
 	// 4. Finished key and verify_data
-	finishedKey, err := DeriveFinishedKey(serverHSTraffic)
+	finishedKey, err := deriveFinishedKey(serverHSTraffic)
 	if err != nil {
 		t.Fatal(err)
 	}
 	transcriptHash := sm3.Sum([]byte("ClientHello...ServerHello...EncryptedExtensions...Certificate"))
-	verifyData, err := ComputeFinishedVerifyData(finishedKey, transcriptHash[:])
+	verifyData, err := computeFinishedVerifyData(finishedKey, transcriptHash[:])
 	if err != nil {
 		t.Fatal(err)
 	}
 
 	// 5. Master Secret
-	masterSecret, err := DeriveMasterSecret(handshakeSecret)
+	masterSecret, err := deriveMasterSecret(handshakeSecret)
 	if err != nil {
 		t.Fatal(err)
 	}
 
 	// 6. Application traffic keys
-	clientAPTraffic, err := DeriveSecret(masterSecret, LabelClientAPTraffic, []byte("full handshake"))
+	clientAPTraffic, err := deriveSecret(masterSecret, labelClientAPTraffic, []byte("full handshake"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -654,21 +654,21 @@ func TestFullKeyScheduleWithFinished(t *testing.T) {
 // TestECDHEKeyExchangeIntegration tests ECDHE + key schedule integration.
 func TestECDHEKeyExchangeIntegration(t *testing.T) {
 	// Generate SM2 key pairs for client and server
-	clientKey, err := GenerateCurveSM2KeyPair()
+	clientKey, err := generateCurveSM2KeyPair()
 	if err != nil {
 		t.Fatal(err)
 	}
-	serverKey, err := GenerateCurveSM2KeyPair()
+	serverKey, err := generateCurveSM2KeyPair()
 	if err != nil {
 		t.Fatal(err)
 	}
 
 	// Compute shared secrets
-	clientShared, err := CurveSM2ECDHE(clientKey, &serverKey.PublicKey)
+	clientShared, err := curveSM2ECDHE(clientKey, &serverKey.PublicKey)
 	if err != nil {
 		t.Fatal(err)
 	}
-	serverShared, err := CurveSM2ECDHE(serverKey, &clientKey.PublicKey)
+	serverShared, err := curveSM2ECDHE(serverKey, &clientKey.PublicKey)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -676,11 +676,11 @@ func TestECDHEKeyExchangeIntegration(t *testing.T) {
 	// Both sides derive the same handshake secret
 	earlySecret := mustEarlySecret(t, nil)
 
-	clientHS, err := DeriveHandshakeSecret(earlySecret, clientShared)
+	clientHS, err := deriveHandshakeSecret(earlySecret, clientShared)
 	if err != nil {
 		t.Fatal(err)
 	}
-	serverHS, err := DeriveHandshakeSecret(earlySecret, serverShared)
+	serverHS, err := deriveHandshakeSecret(earlySecret, serverShared)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -690,18 +690,18 @@ func TestECDHEKeyExchangeIntegration(t *testing.T) {
 	}
 
 	// Derive finished verify data — both sides should compute the same value
-	fk, err := DeriveFinishedKey(clientHS)
+	fk, err := deriveFinishedKey(clientHS)
 	if err != nil {
 		t.Fatal(err)
 	}
 	transcript := []byte("ClientHello...ServerHello")
 	th := sm3.Sum(transcript)
 
-	clientVerify, err := ComputeFinishedVerifyData(fk, th[:])
+	clientVerify, err := computeFinishedVerifyData(fk, th[:])
 	if err != nil {
 		t.Fatal(err)
 	}
-	serverVerify, err := ComputeFinishedVerifyData(fk, th[:])
+	serverVerify, err := computeFinishedVerifyData(fk, th[:])
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -712,9 +712,9 @@ func TestECDHEKeyExchangeIntegration(t *testing.T) {
 }
 
 // TestPublicKeyTypeCompatibility verifies that sm2.PrivateKey.PublicKey
-// can be used as *ecdsa.PublicKey for CurveSM2ECDHE input.
+// can be used as *ecdsa.PublicKey for curveSM2ECDHE input.
 func TestPublicKeyTypeCompatibility(t *testing.T) {
-	key, err := GenerateCurveSM2KeyPair()
+	key, err := generateCurveSM2KeyPair()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -726,9 +726,9 @@ func TestPublicKeyTypeCompatibility(t *testing.T) {
 	}
 
 	// Verify ECDHE works with the type-asserted public key
-	_, err = CurveSM2ECDHE(key, &key.PublicKey)
+	_, err = curveSM2ECDHE(key, &key.PublicKey)
 	if err != nil {
-		t.Fatalf("CurveSM2ECDHE with &key.PublicKey: %v", err)
+		t.Fatalf("curveSM2ECDHE with &key.PublicKey: %v", err)
 	}
 }
 
@@ -777,7 +777,7 @@ func TestHKDFExpandLabelBoundaryLengths(t *testing.T) {
 	secret := make([]byte, 32)
 
 	// Minimum valid length
-	out, err := HKDFExpandLabel(secret, "key", nil, 1)
+	out, err := hkdfExpandLabel(secret, "key", nil, 1)
 	if err != nil {
 		t.Fatalf("length=1: %v", err)
 	}
@@ -786,7 +786,7 @@ func TestHKDFExpandLabelBoundaryLengths(t *testing.T) {
 	}
 
 	// Regression test: 255 was the old limit, must still work
-	out, err = HKDFExpandLabel(secret, "key", nil, 255)
+	out, err = hkdfExpandLabel(secret, "key", nil, 255)
 	if err != nil {
 		t.Fatalf("length=255: %v", err)
 	}
@@ -795,7 +795,7 @@ func TestHKDFExpandLabelBoundaryLengths(t *testing.T) {
 	}
 
 	// Length exceeding HKDF-Expand maximum (255 * 32 = 8160)
-	_, err = HKDFExpandLabel(secret, "key", nil, 8161)
+	_, err = hkdfExpandLabel(secret, "key", nil, 8161)
 	if err == nil {
 		t.Fatal("expected error for length=8161 (exceeds 255*32), got nil")
 	}
@@ -804,7 +804,7 @@ func TestHKDFExpandLabelBoundaryLengths(t *testing.T) {
 // TestCurveSM2ECDHEOffCurvePoint verifies that ECDHE rejects a public key
 // that is not on the SM2 curve.
 func TestCurveSM2ECDHEOffCurvePoint(t *testing.T) {
-	key, err := GenerateCurveSM2KeyPair()
+	key, err := generateCurveSM2KeyPair()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -817,7 +817,7 @@ func TestCurveSM2ECDHEOffCurvePoint(t *testing.T) {
 		Y:     big.NewInt(1),
 	}
 
-	_, err = CurveSM2ECDHE(key, fakePub)
+	_, err = curveSM2ECDHE(key, fakePub)
 	if err == nil {
 		t.Fatal("expected error for off-curve public key, got nil")
 	}
@@ -827,7 +827,7 @@ func TestCurveSM2ECDHEOffCurvePoint(t *testing.T) {
 func TestDeriveTrafficKeysInvalidParams(t *testing.T) {
 	secret := make([]byte, 32)
 
-	// Zero-length key should fail (HKDFExpandLabel rejects length <= 0)
+	// Zero-length key should fail (hkdfExpandLabel rejects length <= 0)
 	_, err := DeriveTrafficKeys(secret, 0, 12)
 	if err == nil {
 		t.Fatal("expected error for keyLen=0, got nil")
@@ -840,12 +840,12 @@ func TestDeriveTrafficKeysInvalidParams(t *testing.T) {
 	}
 }
 
-// TestNewCCMAEADInvalidKey verifies that NewCCMAEAD rejects invalid key lengths.
+// TestNewCCMAEADInvalidKey verifies that newCCMAEAD rejects invalid key lengths.
 func TestNewCCMAEADInvalidKey(t *testing.T) {
 	nonce := make([]byte, 12)
 
 	for _, keyLen := range []int{0, 8, 15, 17, 32} {
-		_, err := NewCCMAEAD(make([]byte, keyLen), nonce)
+		_, err := newCCMAEAD(make([]byte, keyLen), nonce)
 		if err == nil {
 			t.Errorf("expected error for %d-byte CCM key, got nil", keyLen)
 		}

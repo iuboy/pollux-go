@@ -115,7 +115,7 @@ func (c *tlcpConn) serverHandshakeReal() error {
 	// 2b. Resume check: if the client offered a sessionId that hits our cache,
 	// perform an abbreviated handshake (no Certificate/SKE/SHD), reusing the
 	// cached master secret. The server sends Finished first in a resume.
-	if sess := c.lookupResumedSession(&clientHello, suite); sess != nil {
+	if sess := c.lookupResumedSession(&clientHello, suite, alpnSelected); sess != nil {
 		if err := c.serverResumeHandshake(suite, &clientHello, chData, sess, alpnSelected); err != nil {
 			return err
 		}
@@ -244,11 +244,11 @@ func (c *tlcpConn) serverHandshakeReal() error {
 		}
 		// RequireAnyClientCert / RequireAndVerifyClientCert: a cert MUST be
 		// presented regardless of whether clientRoots is configured.
-		// NOTE: pollux-go's ClientAuthType iota ordering differs from stdlib
-		// crypto/tls — here VerifyClientCertIfGiven (3) > RequireAnyClientCert (2),
-		// so a range check (>= RequireAnyClientCert) would wrongly treat the
-		// optional "verify if given" mode as mandatory. Match only the two modes
-		// that unconditionally require a certificate.
+		// NOTE: ClientAuthType keeps crypto/tls's values, and in that order
+		// VerifyClientCertIfGiven (3) > RequireAnyClientCert (2), so a range
+		// check (>= RequireAnyClientCert) would wrongly treat the optional
+		// "verify if given" mode as mandatory. Match only the two modes that
+		// unconditionally require a certificate.
 		if (config.clientAuth == RequireAnyClientCert || config.clientAuth == RequireAndVerifyClientCert) && clientSignCert == nil {
 			return errors.New("tlcp: client did not provide a certificate")
 		}
@@ -358,6 +358,11 @@ func (c *tlcpConn) serverHandshakeReal() error {
 // sessionId. Returns the cached session if it matches the negotiated version
 // and cipher suite, else nil.
 //
+// alpnProtocol is the selection just made for this ClientHello. A session is
+// only resumed under the protocol it was created with (RFC 7301 §3.6): under
+// another one the server falls back to a full handshake, where the new
+// selection takes effect.
+//
 // mTLS 策略绑定（clientRoots 非 nil 的两种验链模式）：resume 命中的会话必须
 // 携带缓存 peerCertificates 且对其重跑链验证（abbreviated handshake 无
 // Certificate/CertificateVerify 消息，客户端身份完全由缓存会话承载）。强制
@@ -367,7 +372,7 @@ func (c *tlcpConn) serverHandshakeReal() error {
 // 目被伪造）→ 放弃 resume 返回 nil，走全握手重新认证——不报错中断，与
 // stdlib TLS 1.2 的 resume 语义一致。无 mTLS 要求时维持原语义（仅
 // version+suite 匹配）。
-func (c *tlcpConn) lookupResumedSession(clientHello *tlcpClientHelloMsg, suite *tlcpCipherSuite) *SessionState {
+func (c *tlcpConn) lookupResumedSession(clientHello *tlcpClientHelloMsg, suite *tlcpCipherSuite, alpnProtocol string) *SessionState {
 	if c.config == nil || c.config.sessionCache == nil || len(clientHello.sessionID) == 0 {
 		return nil
 	}
@@ -379,6 +384,16 @@ func (c *tlcpConn) lookupResumedSession(clientHello *tlcpClientHelloMsg, suite *
 		return nil
 	}
 	if sess.version != c.vers || sess.cipherSuite != suite.id {
+		return nil
+	}
+	if sess.alpnProtocol != alpnProtocol {
+		return nil
+	}
+	// A configuration that demands a client certificate resumes only sessions
+	// that carry one. RequireAnyClientCert was not covered before: its
+	// clientRoots is nil (nothing to verify against), so a session created
+	// before the certificate was required could be resumed without any.
+	if c.config.clientAuth == RequireAnyClientCert && len(sess.peerCertificates) == 0 {
 		return nil
 	}
 	// clientRoots 仅在 ClientAuth >= VerifyClientCertIfGiven 且配置了
@@ -516,6 +531,7 @@ func (c *tlcpConn) createNewServerSession(serverHello *tlcpServerHelloMsg, maste
 		cipherSuite:      c.cipherSuite,
 		masterSecret:     msCopy,
 		peerCertificates: peerCertsCopy,
+		alpnProtocol:     c.clientProtocol,
 		createdAt:        time.Now(),
 	}
 	c.config.sessionCache.Put(serverSessionKey(sess.sessionID), sess)

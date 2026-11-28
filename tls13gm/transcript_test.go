@@ -9,7 +9,7 @@ import (
 
 // wantTranscript builds the expected on-the-wire handshake framing for the
 // given (type, body) pairs and returns its SM3 digest, to compare against
-// Transcript.Sum().
+// transcript.Sum().
 func wantTranscript(t *testing.T, msgs ...struct {
 	typ  uint8
 	body []byte
@@ -30,7 +30,7 @@ func wantTranscript(t *testing.T, msgs ...struct {
 
 func TestTranscript_SingleMessage(t *testing.T) {
 	body := []byte("ClientHello-body")
-	tr := NewTranscript()
+	tr := newTranscript()
 	tr.AddMessage(HandshakeTypeClientHello, body)
 
 	got := tr.Sum()
@@ -48,7 +48,7 @@ func TestTranscript_AccumulatesMultiple(t *testing.T) {
 	sh := []byte("ServerHello-body-longer")
 	ee := []byte{0x00, 0x00} // empty EncryptedExtensions body
 
-	tr := NewTranscript()
+	tr := newTranscript()
 	tr.AddMessage(HandshakeTypeClientHello, ch)
 	tr.AddMessage(HandshakeTypeServerHello, sh)
 	tr.AddMessage(HandshakeTypeEncryptedExtensions, ee)
@@ -73,7 +73,7 @@ func TestTranscript_AccumulatesMultiple(t *testing.T) {
 }
 
 func TestTranscript_SumPreservesState(t *testing.T) {
-	tr := NewTranscript()
+	tr := newTranscript()
 	tr.AddMessage(HandshakeTypeClientHello, []byte("A"))
 
 	first := tr.Sum()
@@ -90,7 +90,7 @@ func TestTranscript_SumPreservesState(t *testing.T) {
 
 func TestTranscript_EmptyBody(t *testing.T) {
 	// An empty body still contributes the 4-byte header to the transcript.
-	tr := NewTranscript()
+	tr := newTranscript()
 	tr.AddMessage(HandshakeTypeEncryptedExtensions, nil)
 	want := wantTranscript(t, struct {
 		typ  uint8
@@ -156,7 +156,7 @@ func TestResetForHelloRetry(t *testing.T) {
 	hrrBody := []byte("HRR-ServerHello-body")
 	hrrFull := append([]byte{HandshakeTypeServerHello, 0x00, 0x00, byte(len(hrrBody))}, hrrBody...)
 
-	tr := NewTranscript()
+	tr := newTranscript()
 	// Seed with an unrelated message to confirm ResetForHelloRetry clears it.
 	tr.AddMessage(HandshakeTypeClientHello, []byte("should-be-discarded"))
 	if err := tr.ResetForHelloRetry(ch1Full, hrrFull); err != nil {
@@ -217,7 +217,7 @@ func TestResetForHelloRetry_ShortHRRError(t *testing.T) {
 		{"3 bytes", []byte{HandshakeTypeServerHello, 0x00, 0x00}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			tr := NewTranscript()
+			tr := newTranscript()
 			seed := []byte("seed-message")
 			tr.AddMessage(HandshakeTypeClientHello, seed)
 			before := tr.Bytes()

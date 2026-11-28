@@ -21,9 +21,16 @@ nonce, err := sm4.GenerateNonce()   // SM4-GCM nonce（12 字节）
 memsecure.ZeroBytes(key)       // 字节切片
 memsecure.ZeroUint32(words)   // []uint32
 memsecure.ZeroUint64(words)   // []uint64
+memsecure.ZeroInt(d)          // big.Int 里的标量（如私钥的 D）
 ```
 
 `ZeroBytes` 通过 `unsafe` 指针写入 + `runtime.KeepAlive` 确保清零不被编译器优化删除（绕过「赋值后不再读取即死存储」判定）。`sm4.ZeroKey` / `sm4.ZeroNonce` 内部即调用 `memsecure.ZeroBytes`。
+
+**`big.Int` 里的私钥标量必须用 `ZeroInt`**。`D.SetInt64(0)` 擦不掉任何东西：`math/big` 把零表示为「把字切片截断到长度 0」，底层数组里的旧字原样留在内存中，仍然可以读出来；`ZeroBytes(D.Bytes())` 擦的也是副本。`ZeroInt` 经 `Bits()` 拿到同一个底层数组，把容量内的每一个字都覆写掉，再把 Int 归零：
+
+```go
+defer memsecure.ZeroInt(priv.D)
+```
 
 ```go
 key, _ := sm4.GenerateKey()
@@ -73,6 +80,7 @@ defer keys.Zero()
 
 ## 5. 已知限制
 
+- **gmsm 私钥对象的内部缓存**：gmsm 的 `sm2.PrivateKey` 在第一次签名时会缓存 `(d+1)⁻¹ mod n`（未导出字段 `inverseOfKeyPlus1`），由它可以还原私钥。`ZeroInt` 只能擦掉标量 `D` 本身，够不着这份缓存；它要等对象被回收。gmsm 提供擦除接口后此处跟进。
 - **Go GC**：可能移动对象但不修改内容，清零后保持为零。
 - **core dump**：进程崩溃的 core dump 可能含密钥。生产建议 `ulimit -c 0` 禁用；`mlock` 内存锁定需平台特定实现，pollux-go 未提供跨平台封装。
 - **swap**：OS 可能换出内存页。建议禁用 swap 或用加密 swap。

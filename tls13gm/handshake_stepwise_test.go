@@ -240,16 +240,16 @@ func buildTestHRR(t *testing.T, cookie []byte) []byte {
 	if err != nil {
 		t.Fatalf("marshal cookie: %v", err)
 	}
-	hrr := &ServerHelloMsg{
-		LegacyVersion: uint16(VersionTLS13),
+	hrr := &serverHelloMsg{
+		LegacyVersion: uint16(versionTLS13),
 		Random:        helloRetryRequestRandom,
 		CipherSuite:   TLS_SM4_GCM_SM3,
-		Extensions: []Extension{
-			{Type: ExtensionTypeSupportedVersions, Data: []byte{0x03, 0x03}},
-			{Type: ExtensionTypeCookie, Data: cookieExt},
+		Extensions: []extension{
+			{Type: extensionTypeSupportedVersions, Data: []byte{0x03, 0x03}},
+			{Type: extensionTypeCookie, Data: cookieExt},
 		},
 	}
-	full, err := MarshalHandshakeMessage(hrr)
+	full, err := marshalHandshakeMessage(hrr)
 	if err != nil {
 		t.Fatalf("marshal HRR: %v", err)
 	}
@@ -301,11 +301,11 @@ func TestClientHandshake_HelloRetryRequest(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read ClientHello2: %v", err)
 	}
-	var ch2Msg ClientHelloMsg
+	var ch2Msg clientHelloMsg
 	if err := ch2Msg.unmarshalBody(ch2Body); err != nil {
 		t.Fatalf("ClientHello2 unmarshal: %v", err)
 	}
-	cookieExt := findExtension(ch2Msg.Extensions, ExtensionTypeCookie)
+	cookieExt := findExtension(ch2Msg.Extensions, extensionTypeCookie)
 	if cookieExt == nil {
 		t.Fatal("ClientHello2 missing cookie extension")
 	}
@@ -354,16 +354,16 @@ func TestClientHello_PreSharedKey(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read ClientHello: %v", err)
 	}
-	var chMsg ClientHelloMsg
+	var chMsg clientHelloMsg
 	if err := chMsg.unmarshalBody(body); err != nil {
 		t.Fatalf("unmarshal: %v", err)
 	}
 
 	// pre_shared_key must be the last extension.
-	if got := chMsg.Extensions[len(chMsg.Extensions)-1].Type; got != ExtensionTypePreSharedKey {
-		t.Fatalf("last extension type %d, want pre_shared_key (%d)", got, ExtensionTypePreSharedKey)
+	if got := chMsg.Extensions[len(chMsg.Extensions)-1].Type; got != extensionTypePreSharedKey {
+		t.Fatalf("last extension type %d, want pre_shared_key (%d)", got, extensionTypePreSharedKey)
 	}
-	pskExt := findExtension(chMsg.Extensions, ExtensionTypePreSharedKey)
+	pskExt := findExtension(chMsg.Extensions, extensionTypePreSharedKey)
 	identities, binders, err := parsePreSharedKeyExtension(pskExt)
 	if err != nil {
 		t.Fatalf("parse pre_shared_key: %v", err)
@@ -376,8 +376,8 @@ func TestClientHello_PreSharedKey(t *testing.T) {
 	}
 
 	// psk_key_exchange_modes must advertise psk_dhe_ke.
-	kemExt := findExtension(chMsg.Extensions, ExtensionTypePSKKeyExchangeModes)
-	if kemExt == nil || len(kemExt) != 2 || kemExt[0] != 1 || kemExt[1] != PSKKeyExchangeModeDHEKE {
+	kemExt := findExtension(chMsg.Extensions, extensionTypePSKKeyExchangeModes)
+	if kemExt == nil || len(kemExt) != 2 || kemExt[0] != 1 || kemExt[1] != pskKeyExchangeModeDHEKE {
 		t.Fatalf("psk_key_exchange_modes = %x, want [01 01]", kemExt)
 	}
 
@@ -525,7 +525,7 @@ func TestHandshake_PSKResumption(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read ticket: %v", err)
 	}
-	var nst NewSessionTicketMsg
+	var nst newSessionTicketMsg
 	if err := nst.unmarshalBody(ticketBody); err != nil {
 		t.Fatalf("unmarshal ticket: %v", err)
 	}
@@ -698,11 +698,11 @@ func TestServerHello_SelectedIdentityEncoding(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read ServerHello: %v", err)
 	}
-	var shMsg ServerHelloMsg
+	var shMsg serverHelloMsg
 	if err := shMsg.unmarshalBody(shBody); err != nil {
 		t.Fatalf("unmarshal ServerHello: %v", err)
 	}
-	pskExt := findExtension(shMsg.Extensions, ExtensionTypePreSharedKey)
+	pskExt := findExtension(shMsg.Extensions, extensionTypePreSharedKey)
 	if pskExt == nil {
 		t.Fatal("PSK-mode ServerHello missing pre_shared_key extension")
 	}
@@ -732,11 +732,11 @@ func TestServerHello_SelectedIdentityEncoding(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read declined ServerHello: %v", err)
 	}
-	var sh3Msg ServerHelloMsg
+	var sh3Msg serverHelloMsg
 	if err := sh3Msg.unmarshalBody(sh3Body); err != nil {
 		t.Fatalf("unmarshal declined ServerHello: %v", err)
 	}
-	if ext := findExtension(sh3Msg.Extensions, ExtensionTypePreSharedKey); ext != nil {
+	if ext := findExtension(sh3Msg.Extensions, extensionTypePreSharedKey); ext != nil {
 		t.Fatalf("full-handshake ServerHello carried pre_shared_key extension: %x", ext)
 	}
 }
@@ -776,7 +776,7 @@ func TestHandshake_EarlyTrafficKeys(t *testing.T) {
 		// AntiReplayCache in production); AllowEarlyData alone no longer
 		// accepts 0-RTT. Use an always-accept stub here to exercise the
 		// 0-RTT handshake path.
-		EarlyDataAcceptor: func([]byte, time.Duration) bool { return true },
+		EarlyDataAcceptor: func(psk, appData []byte, realAge time.Duration) bool { return true },
 	})
 	if err != nil {
 		t.Fatalf("server: %v", err)
@@ -788,11 +788,11 @@ func TestHandshake_EarlyTrafficKeys(t *testing.T) {
 	}
 	// The ClientHello must carry the early_data extension.
 	_, chBody, _, _ := ReadHandshakeMessage(ch)
-	var chMsg ClientHelloMsg
+	var chMsg clientHelloMsg
 	if err := chMsg.unmarshalBody(chBody); err != nil {
 		t.Fatalf("unmarshal CH: %v", err)
 	}
-	if !hasExtension(chMsg.Extensions, ExtensionTypeEarlyData) {
+	if !hasExtension(chMsg.Extensions, extensionTypeEarlyData) {
 		t.Fatal("PSK ClientHello missing early_data extension")
 	}
 	// Client derives 0-RTT keys right after the ClientHello.

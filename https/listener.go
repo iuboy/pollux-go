@@ -116,7 +116,13 @@ func NewHybridListener(inner net.Listener, tlcpCfg *tlcp.Config, tlsCfg *tls.Con
 	}
 }
 
-// SetHandshakeTimeout sets the maximum time to wait for handshake completion.
+// SetHandshakeTimeout sets the maximum time to wait for the protocol sniff and
+// handshake. It bounds that phase only where it is sooner than a deadline the
+// caller has already set on the connection: a caller's deadline is never
+// extended, and it is back in force once the handshake completes. An
+// http.Server sets the first request's header deadline (ReadHeaderTimeout)
+// before the handshake runs, so that timeout covers the handshake as well; on
+// a plain crypto/tls listener it would start only after the handshake.
 // A zero or negative value disables the timeout (not recommended for production).
 //
 // Concurrency: the field is read under l.mu, so the call itself is data-race
@@ -181,6 +187,14 @@ type hybridConn struct {
 	mask    ProtocolMask
 	timeout time.Duration
 
+	// dlMu guards readDL/writeDL: the deadlines the caller last set through
+	// this conn. They are kept so negotiate can put them back after the
+	// handshake — the handshake's own deadline lives on raw, the same
+	// connection, and would otherwise overwrite the caller's.
+	dlMu    sync.Mutex
+	readDL  time.Time
+	writeDL time.Time
+
 	hsMu sync.Mutex
 	mu   sync.Mutex
 	done bool
@@ -202,9 +216,10 @@ type handshaker interface {
 // ensure negotiates the secure conn on first use (see hybridConn). Concurrent
 // first readers/writers are serialized on hsMu: the first drives the
 // handshake, later ones block until the result is cached, then all see the
-// same outcome. The handshake deadline applies to the sniff + handshake phase
-// and is cleared on success, so post-handshake I/O is unbounded by this
-// mechanism (callers set their own deadlines / http.Server timeouts).
+// same outcome. The handshake deadline applies to the sniff + handshake
+// phase only; on success the deadlines the caller had set are back in force
+// (see negotiate — they must not be cleared, or the first request on the
+// connection is read with no timeout).
 //
 // The result cache (done/sec/nerr) is only touched under mu, in short
 // critical sections — never held across I/O — so Close can always obtain a
@@ -240,11 +255,34 @@ func (c *hybridConn) ensure() (net.Conn, error) {
 // negotiate performs the actual sniff + handshake, without holding mu so
 // Close can run concurrently (it interrupts this by closing raw).
 func (c *hybridConn) negotiate() (sec net.Conn, nerr error) {
+	// The handshake deadline is this conn's own. A deadline the caller has
+	// already set is never relaxed, and is put back once the handshake is
+	// done. net/http sets the first request's header deadline before it reads
+	// anything — before the handshake runs inside that read — whereas over a
+	// plain crypto/tls listener it applies the deadline only after the
+	// handshake. Clearing the deadline here, as before, dropped the caller's:
+	// the first request on every connection was then read with no deadline,
+	// so a client that finished the handshake and sent nothing held its
+	// connection open for good, whatever ReadHeaderTimeout said.
+	c.dlMu.Lock()
+	readDL, writeDL := c.readDL, c.writeDL
+	c.dlMu.Unlock()
 	if c.timeout > 0 {
 		// Both read+write deadline: a read-only deadline does not protect
 		// against clients that stall reads during the server's handshake
 		// writes (ServerHello, Certificate, etc.).
-		if err := c.raw.SetDeadline(time.Now().Add(c.timeout)); err != nil {
+		hsRead, hsWrite := time.Now().Add(c.timeout), time.Now().Add(c.timeout)
+		if !readDL.IsZero() && readDL.Before(hsRead) {
+			hsRead = readDL
+		}
+		if !writeDL.IsZero() && writeDL.Before(hsWrite) {
+			hsWrite = writeDL
+		}
+		if err := c.raw.SetReadDeadline(hsRead); err != nil {
+			_ = c.raw.Close()
+			return nil, err
+		}
+		if err := c.raw.SetWriteDeadline(hsWrite); err != nil {
 			_ = c.raw.Close()
 			return nil, err
 		}
@@ -306,11 +344,19 @@ func (c *hybridConn) negotiate() (sec net.Conn, nerr error) {
 		_ = c.raw.Close()
 		return nil, err
 	}
-	if c.timeout > 0 {
-		if err := handshakeConn.SetDeadline(time.Time{}); err != nil {
-			_ = handshakeConn.Close()
-			return nil, err
-		}
+	// Back to the caller's deadlines — read again, the caller may have
+	// changed them while the handshake ran. A caller deadline that elapsed
+	// during the handshake now applies as it stands.
+	c.dlMu.Lock()
+	r, w := c.readDL, c.writeDL
+	c.dlMu.Unlock()
+	if err := c.raw.SetReadDeadline(r); err != nil {
+		_ = c.raw.Close()
+		return nil, err
+	}
+	if err := c.raw.SetWriteDeadline(w); err != nil {
+		_ = c.raw.Close()
+		return nil, err
 	}
 	return handshakeConn, nil
 }
@@ -357,11 +403,31 @@ func (c *hybridConn) Close() error {
 	return c.closeErr
 }
 
-func (c *hybridConn) LocalAddr() net.Addr                { return c.raw.LocalAddr() }
-func (c *hybridConn) RemoteAddr() net.Addr               { return c.raw.RemoteAddr() }
-func (c *hybridConn) SetDeadline(t time.Time) error      { return c.raw.SetDeadline(t) }
-func (c *hybridConn) SetReadDeadline(t time.Time) error  { return c.raw.SetReadDeadline(t) }
-func (c *hybridConn) SetWriteDeadline(t time.Time) error { return c.raw.SetWriteDeadline(t) }
+func (c *hybridConn) LocalAddr() net.Addr  { return c.raw.LocalAddr() }
+func (c *hybridConn) RemoteAddr() net.Addr { return c.raw.RemoteAddr() }
+
+// The deadline setters remember what the caller asks for, so the handshake
+// inside the first Read/Write can restore it afterwards (see hybridConn.dlMu).
+func (c *hybridConn) SetDeadline(t time.Time) error {
+	c.dlMu.Lock()
+	c.readDL, c.writeDL = t, t
+	c.dlMu.Unlock()
+	return c.raw.SetDeadline(t)
+}
+
+func (c *hybridConn) SetReadDeadline(t time.Time) error {
+	c.dlMu.Lock()
+	c.readDL = t
+	c.dlMu.Unlock()
+	return c.raw.SetReadDeadline(t)
+}
+
+func (c *hybridConn) SetWriteDeadline(t time.Time) error {
+	c.dlMu.Lock()
+	c.writeDL = t
+	c.dlMu.Unlock()
+	return c.raw.SetWriteDeadline(t)
+}
 
 // readerConn wraps a bufio.Reader + net.Conn so buffered bytes are
 // consumed before reading from the underlying connection.

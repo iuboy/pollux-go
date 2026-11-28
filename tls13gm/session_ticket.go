@@ -28,13 +28,42 @@ const ticketClockSkewSecs int64 = 60
 // sessionTicketVersion is the format version carried as the first byte of every
 // encrypted ticket, and used as AEAD additional data.
 //
-// v0x04 folds an issuance timestamp (be64 unix seconds) and the advertised
+// v0x04 folded an issuance timestamp (be64 unix seconds) and the advertised
 // validity (be32 seconds) into the plaintext, so DecryptSessionTicketWithData
 // can decline expired tickets without per-ticket server state (第四轮审计 P3:
-// 之前的票据永不过期)。Earlier tickets (v0x01 PSK-only, v0x02 PSK+age, v0x03
-// PSK+age+appData without expiry) are not accepted: a stale ticket fails at the
-// version byte and the client falls back to a full handshake.
-const sessionTicketVersion byte = 0x04
+// 之前的票据永不过期).
+//
+// v0x05 appends a length-prefixed binding trailer after the application data:
+//
+//	ticket    = version(1) || nonce(12) || SM4-GCM(tek, iv=nonce, aad=[version], plaintext)
+//	plaintext = psk || be32(ticketAgeAdd) || be64(issuedAtUnixSec) || be32(lifetimeSec) ||
+//	            appData || be32(len(appData)) || binding || be16(len(binding))
+//	binding   = be16(len(sni)) || sni || be16(len(alpn)) || alpn
+//
+// The binding records the server_name (SNI) and the negotiated ALPN protocol
+// of the session that issued the ticket; on resumption the server only
+// selects the PSK when the new ClientHello carries the same values (see
+// TicketBinding). It trails so the v0x04 field layout in front of it is
+// untouched. Earlier tickets (v0x01–v0x04, without binding) are not
+// accepted: a stale ticket fails at the version byte and the client falls
+// back to a full handshake.
+const sessionTicketVersion byte = 0x05
+
+// TicketBinding ties a session ticket to the ClientHello properties a resumed
+// session must preserve: the server_name extension (SNI) and the negotiated
+// ALPN protocol of the session that issued the ticket. An empty string means
+// the issuing session carried no SNI / negotiated no protocol.
+//
+// RFC 8446 §4.6.1 (with RFC 6066 §3) requires a server to resume only when the
+// new ClientHello's SNI matches the session's, and not to resume across an
+// ALPN change; RFC 9001 §8.1 forbids accepting 0-RTT in either case. Without
+// the binding a ticket would fund a session — and replay 0-RTT data — under a
+// different virtual host or application protocol: all virtual hosts of a
+// deployment share the ticket keys.
+type TicketBinding struct {
+	ServerName string
+	ALPN       string
+}
 
 // ticketTimeNow 返回当前时间;测试覆写此变量以构造确定性的过期/未过期票据。
 // 生产代码不得替换(与 pwHash readRandom 的测试缝同一约定)。
@@ -45,6 +74,7 @@ var (
 	errTicketVersion       = errors.New("tls13gm: unsupported session ticket version")
 	errTicketNoKey         = errors.New("tls13gm: no session-ticket encryption key")
 	errTicketUndecryptable = errors.New("tls13gm: session ticket failed to decrypt under every key")
+	errTicketBinding       = errors.New("tls13gm: malformed session-ticket binding")
 	// errTicketExpired wraps errTicketUndecryptable so existing callers that
 	// match the undecryptable sentinel (errors.Is) keep declining expired
 	// tickets identically, while still being able to distinguish the cause.
@@ -53,22 +83,21 @@ var (
 
 // EncryptSessionTicket encrypts a resumption PSK and its ticket_age_add into an
 // opaque stateless session-ticket identity under the given TEK, with no
-// application data. lifetime is the validity in seconds that the accompanying
-// NewSessionTicket advertises (RFC 8446 §4.6.1 caps it at 604800; values above
-// the cap are rejected). See EncryptSessionTicketWithData for the format.
+// application data and no binding (a ticket that can only be resumed by a
+// ClientHello without SNI or ALPN). See EncryptSessionTicketWithData.
 func EncryptSessionTicket(tek, psk []byte, ticketAgeAdd, lifetime uint32) ([]byte, error) {
-	return EncryptSessionTicketWithData(tek, psk, ticketAgeAdd, lifetime, nil)
+	return EncryptSessionTicketWithData(tek, psk, ticketAgeAdd, lifetime, nil, TicketBinding{})
 }
 
 // EncryptSessionTicketWithData encrypts a resumption PSK, its ticket_age_add,
-// its validity window, and an opaque application-data blob into an opaque
-// stateless session-ticket identity under the given TEK. The format is:
+// its validity window, an opaque application-data blob and the session binding
+// into an opaque stateless session-ticket identity under the given TEK. The
+// format is documented at sessionTicketVersion; the trailing fields are
 //
-//	ticket    = version(1) || nonce(12) || SM4-GCM(tek, iv=nonce, aad=[version], plaintext)
 //	plaintext = psk || be32(ticketAgeAdd) || be64(issuedAtUnixSec) || be32(lifetimeSec) ||
-//	            appData || be32(len(appData))
+//	            appData || be32(len(appData)) || binding || be16(len(binding))
 //
-// The trailing length makes the variable-length fields parseable in one pass
+// The trailing lengths make the variable-length fields parseable in one pass
 // from the end. The issuance timestamp and validity travel inside the AEAD —
 // the version byte used as additional data authenticates the whole plaintext —
 // so DecryptSessionTicketWithData can decline expired tickets with no
@@ -77,18 +106,29 @@ func EncryptSessionTicket(tek, psk []byte, ticketAgeAdd, lifetime uint32) ([]byt
 // is expired on issuance (RFC's "discard immediately" semantics). The nonce is
 // fresh per ticket so AEAD nonces never repeat. The server keeps no per-ticket
 // state: the PSK, the ticket_age_add needed for anti-replay, the validity
-// window, and the application data all travel encrypted in the ticket.
-// tls13gm never interprets appData — a QUIC transport stores the server's
-// marshaled transport parameters there.
-func EncryptSessionTicketWithData(tek, psk []byte, ticketAgeAdd, lifetime uint32, appData []byte) ([]byte, error) {
+// window, the application data and the binding all travel encrypted in the
+// ticket. tls13gm never interprets appData — a QUIC transport stores the
+// server's marshaled transport parameters there.
+func EncryptSessionTicketWithData(tek, psk []byte, ticketAgeAdd, lifetime uint32, appData []byte, binding TicketBinding) ([]byte, error) {
 	if len(tek) != SessionTicketKeyLen {
 		return nil, fmt.Errorf("tls13gm: session-ticket key must be %d bytes, got %d", SessionTicketKeyLen, len(tek))
 	}
 	if lifetime > maxSessionTicketLifetime {
 		return nil, fmt.Errorf("tls13gm: session-ticket lifetime %d exceeds RFC 8446 §4.6.1 maximum %d", lifetime, maxSessionTicketLifetime)
 	}
+	// A ticket with no PSK must never be minted. The early secret is
+	// HKDF-Extract(salt, PSK), and an empty PSK is the "no PSK" input: every
+	// key derived from it — 0-RTT keys included — is a function of public
+	// data, so anyone holding such a ticket forges 0-RTT the server accepts.
+	if len(psk) == 0 {
+		return nil, errors.New("tls13gm: session-ticket PSK is empty")
+	}
 	if uint64(len(appData)) > 1<<20 {
 		return nil, fmt.Errorf("tls13gm: session-ticket app data too large (%d bytes, max 1MiB)", len(appData))
+	}
+	bind, err := marshalTicketBinding(binding)
+	if err != nil {
+		return nil, err
 	}
 	var nonce [12]byte
 	if _, err := rand.Read(nonce[:]); err != nil {
@@ -98,7 +138,7 @@ func EncryptSessionTicketWithData(tek, psk []byte, ticketAgeAdd, lifetime uint32
 	if err != nil {
 		return nil, err
 	}
-	plaintext := make([]byte, 0, len(psk)+4+8+4+len(appData)+4)
+	plaintext := make([]byte, 0, len(psk)+16+len(appData)+4+len(bind)+2)
 	plaintext = append(plaintext, psk...)
 	var beBuf [8]byte
 	binary.BigEndian.PutUint32(beBuf[:4], ticketAgeAdd)
@@ -109,7 +149,10 @@ func EncryptSessionTicketWithData(tek, psk []byte, ticketAgeAdd, lifetime uint32
 	plaintext = append(plaintext, beBuf[:4]...) // be32(lifetimeSec)
 	plaintext = append(plaintext, appData...)
 	binary.BigEndian.PutUint32(beBuf[:4], uint32(len(appData)))
-	plaintext = append(plaintext, beBuf[:4]...)
+	plaintext = append(plaintext, beBuf[:4]...) // be32(len(appData))
+	plaintext = append(plaintext, bind...)
+	binary.BigEndian.PutUint16(beBuf[:2], uint16(len(bind)))
+	plaintext = append(plaintext, beBuf[:2]...) // be16(len(binding))
 	ct, err := aead.Seal(0, plaintext, []byte{sessionTicketVersion})
 	if err != nil {
 		return nil, err
@@ -138,28 +181,29 @@ func EncryptSessionTicketWithData(tek, psk []byte, ticketAgeAdd, lifetime uint32
 // a remote timing oracle that would otherwise reveal how deep into the
 // rotation window the matching key sits.
 func DecryptSessionTicket(teks [][]byte, ticket []byte) ([]byte, uint32, error) {
-	psk, ageAdd, _, err := DecryptSessionTicketWithData(teks, ticket)
+	psk, _, ageAdd, _, err := DecryptSessionTicketWithData(teks, ticket)
 	return psk, ageAdd, err
 }
 
-// DecryptSessionTicketWithData recovers the PSK, ticket_age_add, and the opaque
-// application-data blob from an opaque ticket (see EncryptSessionTicketWithData
-// for the plaintext layout). appData is nil for tickets issued without one.
-// The validity window inside the plaintext is checked against the current time
-// (with ticketClockSkewSecs tolerance): an expired ticket is declined —
-// errTicketExpired, which wraps errTicketUndecryptable so callers treating any
-// decryption failure as a PSK decline are unaffected (第四轮审计 P3).
-func DecryptSessionTicketWithData(teks [][]byte, ticket []byte) ([]byte, uint32, []byte, error) {
+// DecryptSessionTicketWithData recovers the PSK, the ticket_age_add, the opaque
+// application-data blob and the session binding from an opaque ticket (see
+// EncryptSessionTicketWithData for the plaintext layout). appData is nil for
+// tickets issued without one. The validity window inside the plaintext is
+// checked against the current time (with ticketClockSkewSecs tolerance): an
+// expired ticket is declined — errTicketExpired, which wraps
+// errTicketUndecryptable so callers treating any decryption failure as a PSK
+// decline are unaffected (第四轮审计 P3).
+func DecryptSessionTicketWithData(teks [][]byte, ticket []byte) (psk, appData []byte, ageAdd uint32, binding TicketBinding, err error) {
 	if len(ticket) < 1+12 {
-		return nil, 0, nil, errTicketTooShort
+		return nil, nil, 0, TicketBinding{}, errTicketTooShort
 	}
 	if ticket[0] != sessionTicketVersion {
-		return nil, 0, nil, fmt.Errorf("%w: %d", errTicketVersion, ticket[0])
+		return nil, nil, 0, TicketBinding{}, fmt.Errorf("%w: %d", errTicketVersion, ticket[0])
 	}
 	nonce := ticket[1:13]
 	ct := ticket[13:]
 	if len(teks) == 0 {
-		return nil, 0, nil, errTicketNoKey
+		return nil, nil, 0, TicketBinding{}, errTicketNoKey
 	}
 	aad := []byte{sessionTicketVersion}
 	// Always try every candidate. A success records the candidate plaintext
@@ -176,8 +220,9 @@ func DecryptSessionTicketWithData(teks [][]byte, ticket []byte) ([]byte, uint32,
 	// this loop to preserve the timing contract.
 	var (
 		result  []byte
-		ageAdd  uint32
-		appData []byte
+		app     []byte
+		bind    TicketBinding
+		age     uint32
 		ok      bool
 		expired bool
 	)
@@ -190,7 +235,7 @@ func DecryptSessionTicketWithData(teks [][]byte, ticket []byte) ([]byte, uint32,
 			continue
 		}
 		if pt, err := aead.Open(0, ct, aad); err == nil {
-			psk, age, issuedAt, lifetime, data, perr := parseTicketPlaintext(pt)
+			psk, ageAdd, issuedAt, lifetime, data, b, perr := parseTicketPlaintext(pt)
 			if perr != nil {
 				// 解析失败的明文(可能含有效 PSK)即刻擦除再试下一把钥匙。
 				memsecure.ZeroBytes(pt)
@@ -211,7 +256,7 @@ func DecryptSessionTicketWithData(teks [][]byte, ticket []byte) ([]byte, uint32,
 			// 是 pt 的子切片,归调用方生命周期管理(Zero());其余命中的
 			// 整套明文(含另一把有效 PSK)在此即刻擦除,不留在堆上。
 			if !ok {
-				result, ageAdd, appData, ok = psk, age, data, true
+				result, age, app, bind, ok = psk, ageAdd, data, b, true
 			} else {
 				memsecure.ZeroBytes(pt)
 			}
@@ -219,11 +264,11 @@ func DecryptSessionTicketWithData(teks [][]byte, ticket []byte) ([]byte, uint32,
 	}
 	if !ok {
 		if expired {
-			return nil, 0, nil, errTicketExpired
+			return nil, nil, 0, TicketBinding{}, errTicketExpired
 		}
-		return nil, 0, nil, errTicketUndecryptable
+		return nil, nil, 0, TicketBinding{}, errTicketUndecryptable
 	}
-	return result, ageAdd, appData, nil
+	return result, app, age, bind, nil
 }
 
 // ticketIsFresh reports whether the validity window [issuedAt,
@@ -246,27 +291,94 @@ func ticketIsFresh(issuedAt int64, lifetime uint32) bool {
 	return true
 }
 
+// marshalTicketBinding encodes binding as
+// be16(len(sni)) || sni || be16(len(alpn)) || alpn.
+func marshalTicketBinding(b TicketBinding) ([]byte, error) {
+	for _, f := range []struct {
+		name  string
+		value string
+	}{{"server_name", b.ServerName}, {"alpn", b.ALPN}} {
+		if len(f.value) > 0xFFFF {
+			return nil, fmt.Errorf("%w: %s is %d bytes, max 65535", errTicketBinding, f.name, len(f.value))
+		}
+	}
+	out := make([]byte, 0, 4+len(b.ServerName)+len(b.ALPN))
+	out = binary.BigEndian.AppendUint16(out, uint16(len(b.ServerName)))
+	out = append(out, b.ServerName...)
+	out = binary.BigEndian.AppendUint16(out, uint16(len(b.ALPN)))
+	out = append(out, b.ALPN...)
+	if len(out) > 0xFFFF {
+		return nil, fmt.Errorf("%w: encoded length %d exceeds 65535", errTicketBinding, len(out))
+	}
+	return out, nil
+}
+
+// parseTicketBinding decodes marshalTicketBinding's output. Every byte must be
+// consumed.
+func parseTicketBinding(b []byte) (TicketBinding, error) {
+	var out TicketBinding
+	fields := []*string{&out.ServerName, &out.ALPN}
+	for _, dst := range fields {
+		if len(b) < 2 {
+			return TicketBinding{}, errTicketBinding
+		}
+		n := int(binary.BigEndian.Uint16(b))
+		b = b[2:]
+		if len(b) < n {
+			return TicketBinding{}, errTicketBinding
+		}
+		*dst = string(b[:n])
+		b = b[n:]
+	}
+	if len(b) != 0 {
+		return TicketBinding{}, fmt.Errorf("%w: %d trailing bytes", errTicketBinding, len(b))
+	}
+	return out, nil
+}
+
 // parseTicketPlaintext splits a decrypted ticket plaintext
 // (psk || be32(ageAdd) || be64(issuedAtUnixSec) || be32(lifetimeSec) ||
-// appData || be32(len(appData))) into its fields.
-func parseTicketPlaintext(pt []byte) ([]byte, uint32, int64, uint32, []byte, error) {
+// appData || be32(len(appData)) || binding || be16(len(binding))) into its
+// fields. psk and appData alias pt; the caller owns pt's lifetime.
+func parseTicketPlaintext(pt []byte) (psk []byte, ageAdd uint32, issuedAt int64, lifetime uint32, data []byte, binding TicketBinding, err error) {
+	zero := func(err error) ([]byte, uint32, int64, uint32, []byte, TicketBinding, error) {
+		return nil, 0, 0, 0, nil, TicketBinding{}, err
+	}
+	// Trailing binding: binding || be16(len(binding)).
+	if len(pt) < 2 {
+		return zero(errTicketTooShort)
+	}
+	bindLen := int(binary.BigEndian.Uint16(pt[len(pt)-2:]))
+	if bindLen > len(pt)-2 {
+		return zero(errTicketTooShort)
+	}
+	binding, err = parseTicketBinding(pt[len(pt)-2-bindLen : len(pt)-2])
+	if err != nil {
+		return zero(err)
+	}
+	body := pt[:len(pt)-2-bindLen]
 	// psk 之后的定长尾部:ageAdd(4) || issuedAt(8) || lifetime(4) || appDataLen(4)。
 	const fixedTail = 4 + 8 + 4 + 4
-	if len(pt) < fixedTail {
-		return nil, 0, 0, 0, nil, errTicketTooShort
+	if len(body) < fixedTail {
+		return zero(errTicketTooShort)
 	}
-	dataLen := int(binary.BigEndian.Uint32(pt[len(pt)-4:]))
-	if dataLen > len(pt)-fixedTail {
-		return nil, 0, 0, 0, nil, fmt.Errorf("tls13gm: session-ticket app data length %d overruns plaintext", dataLen)
+	dataLen := int(binary.BigEndian.Uint32(body[len(body)-4:]))
+	if dataLen > len(body)-fixedTail {
+		return zero(fmt.Errorf("tls13gm: session-ticket app data length %d overruns plaintext", dataLen))
 	}
-	split := len(pt) - fixedTail - dataLen
-	psk := pt[:split]
-	ageAdd := binary.BigEndian.Uint32(pt[split : split+4])
-	issuedAt := int64(binary.BigEndian.Uint64(pt[split+4 : split+12]))
-	lifetime := binary.BigEndian.Uint32(pt[split+12 : split+16])
-	var data []byte
+	split := len(body) - fixedTail - dataLen
+	if split == 0 {
+		// A ticket that carries no PSK (issued by an older caller that passed
+		// an empty one). Its binder is computed from public data, so it would
+		// authenticate anyone; decline it like an undecryptable ticket.
+		return zero(errors.New("tls13gm: session ticket carries an empty PSK"))
+	}
+	psk = body[:split]
+	ageAdd = binary.BigEndian.Uint32(body[split : split+4])
+	issuedAt = int64(binary.BigEndian.Uint64(body[split+4 : split+12]))
+	lifetime = binary.BigEndian.Uint32(body[split+12 : split+16])
 	if dataLen > 0 {
-		data = pt[split+16 : len(pt)-4]
+		data = body[split+16 : len(body)-4]
 	}
-	return psk, ageAdd, issuedAt, lifetime, data, nil
+	return psk, ageAdd, issuedAt, lifetime, data, binding, nil
 }

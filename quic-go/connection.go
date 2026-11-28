@@ -378,7 +378,7 @@ var newConnection = func(
 	// GM 构造失败（配置缺失 / 非 QUIC v1 / keygen 失败）时返回错误，让连接
 	// 创建失败——服务端按既有拒绝路径回 CONNECTION_REFUSED（单连接失败，不
 	// 杀进程），见 gm_hook.go 的设计裁决注释。
-	gmCS, gmOK, gmErr := newGMCryptoSetupServerHook(conf, clientDestConnID, params, logger, s.version)
+	gmCS, gmOK, gmErr := newGMCryptoSetupServerHook(conf, clientDestConnID, params, logger, s.version, s.rttStats)
 	if gmErr != nil {
 		return nil, gmErr
 	}
@@ -524,7 +524,7 @@ var newClientConnection = func(
 	var cs handshake.CryptoSetup
 	// GM 构造失败时返回错误，让 Dial 直接报错（单连接失败，不杀进程），
 	// 见 gm_hook.go 的设计裁决注释。
-	gmCS, gmOK, gmErr := newGMCryptoSetupClientHook(conf, destConnID, params, logger, s.version)
+	gmCS, gmOK, gmErr := newGMCryptoSetupClientHook(conf, destConnID, params, logger, s.version, s.rttStats)
 	if gmErr != nil {
 		return nil, gmErr
 	}

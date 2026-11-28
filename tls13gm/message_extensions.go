@@ -5,9 +5,9 @@ import (
 	"fmt"
 )
 
-// Extension is a single TLS extension: its 2-byte type and raw data. Parsed
+// extension is a single TLS extension: its 2-byte type and raw data. Parsed
 // extensions carry their data verbatim so each message can interpret it.
-type Extension struct {
+type extension struct {
 	Type uint16
 	Data []byte
 }
@@ -15,7 +15,7 @@ type Extension struct {
 // marshalExtensions writes extensions as the TLS vector
 // [length(2) | (type(2) | data_len(2) | data)*]. The returned slice is the full
 // vector (length prefix included), ready to append into a message body.
-func marshalExtensions(exts []Extension) ([]byte, error) {
+func marshalExtensions(exts []extension) ([]byte, error) {
 	body := make([]byte, 0, 256)
 	for _, e := range exts {
 		if len(e.Data) > 0xFFFF {
@@ -37,7 +37,7 @@ func marshalExtensions(exts []Extension) ([]byte, error) {
 
 // parseExtensions parses a TLS extensions vector (length prefix included) and
 // returns the individual extensions plus the number of input bytes consumed.
-func parseExtensions(b []byte) ([]Extension, int, error) {
+func parseExtensions(b []byte) ([]extension, int, error) {
 	if len(b) < 2 {
 		return nil, 0, fmt.Errorf("tls13gm: truncated extensions length (have %d bytes)", len(b))
 	}
@@ -45,7 +45,7 @@ func parseExtensions(b []byte) ([]Extension, int, error) {
 	if len(b) < 2+vecLen {
 		return nil, 0, fmt.Errorf("tls13gm: truncated extensions vector (declared %d, have %d)", vecLen, len(b)-2)
 	}
-	exts := []Extension{}
+	exts := []extension{}
 	p := b[2 : 2+vecLen]
 	for len(p) >= 4 {
 		typ := uint16(p[0])<<8 | uint16(p[1])
@@ -53,7 +53,7 @@ func parseExtensions(b []byte) ([]Extension, int, error) {
 		if len(p) < 4+dataLen {
 			return nil, 0, fmt.Errorf("tls13gm: truncated extension %d data (declared %d, have %d)", typ, dataLen, len(p)-4)
 		}
-		exts = append(exts, Extension{Type: typ, Data: append([]byte(nil), p[4:4+dataLen]...)})
+		exts = append(exts, extension{Type: typ, Data: append([]byte(nil), p[4:4+dataLen]...)})
 		p = p[4+dataLen:]
 	}
 	if len(p) != 0 {
@@ -65,7 +65,7 @@ func parseExtensions(b []byte) ([]Extension, int, error) {
 // findExtension returns the data of the first extension of the given type, or
 // nil if absent. Note: an extension that is present but carries no data (e.g.
 // early_data) also yields nil; use hasExtension to test for presence.
-func findExtension(exts []Extension, typ uint16) []byte {
+func findExtension(exts []extension, typ uint16) []byte {
 	for _, e := range exts {
 		if e.Type == typ {
 			return e.Data
@@ -81,7 +81,7 @@ func findExtension(exts []Extension, typ uint16) []byte {
 // to test only early_data, but the helper mirrors findExtension's shape.
 //
 //nolint:unparam // generic presence check by design; today's callers happen
-func hasExtension(exts []Extension, typ uint16) bool {
+func hasExtension(exts []extension, typ uint16) bool {
 	for _, e := range exts {
 		if e.Type == typ {
 			return true

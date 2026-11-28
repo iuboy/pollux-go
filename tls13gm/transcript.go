@@ -7,7 +7,7 @@ import (
 	"github.com/iuboy/pollux-go/sm3"
 )
 
-// Transcript accumulates the TLS 1.3 handshake transcript (RFC 8446 §4.4.1) as
+// transcript accumulates the TLS 1.3 handshake transcript (RFC 8446 §4.4.1) as
 // the raw bytes of every handshake message in order, each framed as
 // [type(1) | length(3) | body] to match the on-the-wire handshake message
 // layout.
@@ -17,23 +17,23 @@ import (
 // and finalizes without disturbing the running hash). This avoids the O(n²)
 // cost of re-hashing the entire accumulated buffer at every key-schedule
 // boundary, of which there are ~8-10 per handshake. Callers that need the
-// transcript hash (DeriveSecret, ComputeFinishedVerifyData,
-// Sign/VerifyCertificateVerify) MUST pass Sum(), not Bytes().
-type Transcript struct {
+// transcript hash (deriveSecret, computeFinishedVerifyData,
+// Sign/verifyCertificateVerify) MUST pass Sum(), not Bytes().
+type transcript struct {
 	buf []byte    // raw accumulated handshake bytes (Bytes())
 	h   hash.Hash // incremental SM3 digest; Sum() snapshots it
 }
 
-// NewTranscript returns a fresh empty transcript.
-func NewTranscript() *Transcript {
-	return &Transcript{h: sm3.New()}
+// newTranscript returns a fresh empty transcript.
+func newTranscript() *transcript {
+	return &transcript{h: sm3.New()}
 }
 
 // AddMessage incorporates a handshake message — its type and raw body — into
 // the transcript. The body excludes the 4-byte handshake header; AddMessage
 // synthesizes that header from the type and body length and feeds both the
 // header and body to the incremental digest.
-func (t *Transcript) AddMessage(msgType uint8, body []byte) {
+func (t *transcript) AddMessage(msgType uint8, body []byte) {
 	l := len(body)
 	var hdr [4]byte
 	hdr[0] = msgType
@@ -50,9 +50,9 @@ func (t *Transcript) AddMessage(msgType uint8, body []byte) {
 // framed as type|length(3)|body). The copy is intentional: returning the
 // internal slice would let callers mutate transcript state. Prefer Sum() for
 // cryptographic consumption — Bytes() is retained for inspection/debugging
-// only and must not be passed to DeriveSecret or the Certificate/Finished
+// only and must not be passed to deriveSecret or the Certificate/Finished
 // routines (they expect a hash).
-func (t *Transcript) Bytes() []byte {
+func (t *transcript) Bytes() []byte {
 	out := make([]byte, len(t.buf))
 	copy(out, t.buf)
 	return out
@@ -60,9 +60,9 @@ func (t *Transcript) Bytes() []byte {
 
 // Sum returns the SM3 transcript-hash snapshot without altering the running
 // accumulation, so further messages can still be added. This is the value to
-// pass to DeriveSecret, ComputeFinishedVerifyData, and
-// Sign/VerifyCertificateVerify.
-func (t *Transcript) Sum() []byte {
+// pass to deriveSecret, computeFinishedVerifyData, and
+// Sign/verifyCertificateVerify.
+func (t *transcript) Sum() []byte {
 	return t.h.Sum(nil)
 }
 
@@ -79,7 +79,7 @@ func (t *Transcript) Sum() []byte {
 // error,且先校验后清空,出错时转写保持原样。调用方(客户端
 // HandleHelloRetryRequest)在解出合法 HRR 消息后才调用本方法,故该路径
 // 实际不可达;防御性返回仅为守住"永不静默 desync"的契约。
-func (t *Transcript) ResetForHelloRetry(clientHello1, hrr []byte) error {
+func (t *transcript) ResetForHelloRetry(clientHello1, hrr []byte) error {
 	if len(hrr) < 4 {
 		return errors.New("tls13gm: transcript: HelloRetryRequest message shorter than the 4-byte handshake header")
 	}

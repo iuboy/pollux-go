@@ -458,11 +458,11 @@ func TestSessionKeyRolePrefix(t *testing.T) {
 	serverConn.vers = tlcpVersionTLCP
 	suite := tlcpLookupCipherSuite(SuiteECC_SM2_SM4_GCM_SM3)
 	ch := &tlcpClientHelloMsg{version: tlcpVersionTLCP, sessionID: id, cipherSuites: []uint16{SuiteECC_SM2_SM4_GCM_SM3}}
-	if sess := serverConn.lookupResumedSession(ch, suite); sess != nil {
+	if sess := serverConn.lookupResumedSession(ch, suite, ""); sess != nil {
 		t.Fatal("服务端 resume 命中了客户端角色的缓存条目")
 	}
 	cache.Put(serverSessionKey(id), mkSess())
-	if sess := serverConn.lookupResumedSession(ch, suite); sess == nil {
+	if sess := serverConn.lookupResumedSession(ch, suite, ""); sess == nil {
 		t.Fatal("服务端应命中自己角色的缓存条目")
 	}
 }

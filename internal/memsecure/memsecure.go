@@ -5,6 +5,7 @@ package memsecure
 
 import (
 	"crypto/subtle"
+	"math/big"
 	"runtime"
 	"unsafe"
 )
@@ -17,7 +18,8 @@ import (
 //  2. unsafe pointer write (harder for compiler to prove is dead)
 //  3. runtime.KeepAlive (prevents premature GC)
 //
-// For keys stored in big.Int (e.g., *ecdsa.PrivateKey.D), use D.SetInt64(0) instead.
+// For a scalar held in a big.Int (e.g., *ecdsa.PrivateKey.D), use [ZeroInt] —
+// SetInt64(0) does not erase the limbs.
 func ZeroBytes(data []byte) {
 	if len(data) == 0 {
 		return
@@ -35,6 +37,36 @@ func ZeroBytes(data []byte) {
 
 	// Layer 3: prevent GC from collecting data before zeroing completes.
 	runtime.KeepAlive(data)
+}
+
+// ZeroInt zeroes the limbs backing a big.Int and sets it to zero. Use it for
+// scalars held in a big.Int — the D of an *ecdsa.PrivateKey or *sm2.PrivateKey.
+//
+// SetInt64(0) erases nothing. math/big represents zero by truncating the limb
+// slice to length 0 (nat.setWord: `return z[:0]`); the Int keeps pointing at
+// the backing array, so the old words stay reachable and readable — through a
+// heap dump, or through any copy of the slice header — until the array is
+// collected. Bits() exposes that same array, so every word of its capacity is
+// overwritten here, not only the significant length: words beyond the length
+// are stale higher limbs of earlier, larger values.
+//
+// The Int is truncated afterwards. Truncating first would leave it holding an
+// all-zero limb slice of nonzero length, which is not a normalized Int and
+// reports Sign() == 1.
+//
+// Aliases are zeroed with it: two Ints sharing a backing array (a struct copy)
+// lose their value together. x must own its backing array, as every key scalar
+// does.
+func ZeroInt(x *big.Int) {
+	if x == nil {
+		return
+	}
+	if words := x.Bits(); cap(words) > 0 {
+		all := words[:cap(words)]
+		view := unsafe.Slice((*byte)(unsafe.Pointer(&all[0])), len(all)*int(unsafe.Sizeof(all[0]))) // #nosec G103 -- view the limbs as bytes for ZeroBytes
+		ZeroBytes(view)
+	}
+	x.SetInt64(0)
 }
 
 // SliceFromBytes has been removed: it provided no real security benefit

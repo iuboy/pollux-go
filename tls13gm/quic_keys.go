@@ -34,16 +34,16 @@ func DeriveQUICPacketKeys(trafficSecret []byte) (*QUICPacketKeys, error) {
 	if len(trafficSecret) == 0 {
 		return nil, errors.New("tls13gm: QUIC traffic secret must not be empty")
 	}
-	key, err := HKDFExpandLabel(trafficSecret, LabelQUICKey, nil, quicAEADKeyLen)
+	key, err := hkdfExpandLabel(trafficSecret, labelQUICKey, nil, quicAEADKeyLen)
 	if err != nil {
 		return nil, fmt.Errorf("tls13gm: derive QUIC AEAD key: %w", err)
 	}
-	iv, err := HKDFExpandLabel(trafficSecret, LabelQUICIV, nil, quicAEADIVLen)
+	iv, err := hkdfExpandLabel(trafficSecret, labelQUICIV, nil, quicAEADIVLen)
 	if err != nil {
 		memsecure.ZeroBytes(key)
 		return nil, fmt.Errorf("tls13gm: derive QUIC AEAD IV: %w", err)
 	}
-	hp, err := HKDFExpandLabel(trafficSecret, LabelQUICHP, nil, quicHeaderKeyLen)
+	hp, err := hkdfExpandLabel(trafficSecret, labelQUICHP, nil, quicHeaderKeyLen)
 	if err != nil {
 		memsecure.ZeroBytes(key)
 		memsecure.ZeroBytes(iv)
@@ -70,7 +70,7 @@ func QUICKeyUpdate(trafficSecret []byte) ([]byte, error) {
 	if len(trafficSecret) == 0 {
 		return nil, errors.New("tls13gm: QUIC traffic secret must not be empty")
 	}
-	out, err := HKDFExpandLabel(trafficSecret, LabelQUICKU, nil, len(trafficSecret))
+	out, err := hkdfExpandLabel(trafficSecret, labelQUICKU, nil, len(trafficSecret))
 	if err != nil {
 		return nil, err
 	}
@@ -102,15 +102,15 @@ var quicV1InitialSalt = [20]byte{
 	0x9a, 0xe6, 0xa4, 0xc8, 0x0c, 0xad, 0xcc, 0xbb, 0x7f, 0x0a,
 }
 
-// DeriveQUICInitialSecret derives the QUIC Initial secret from the destination
+// deriveQUICInitialSecret derives the QUIC Initial secret from the destination
 // connection ID using the QUIC v1 initial salt (RFC 9001 §5.2):
 //
 //	initial_secret = HKDF-Extract(initial_salt, dcid)
 //
 // The returned secret is fed into DeriveQUICInitialSecrets (or
-// HKDFExpandLabel with "client in"/"server in") to obtain the per-endpoint
+// hkdfExpandLabel with "client in"/"server in") to obtain the per-endpoint
 // Initial secrets, which in turn drive DeriveQUICPacketKeys.
-func DeriveQUICInitialSecret(destinationConnectionID []byte) ([]byte, error) {
+func deriveQUICInitialSecret(destinationConnectionID []byte) ([]byte, error) {
 	if len(destinationConnectionID) == 0 {
 		return nil, errors.New("tls13gm: QUIC destination connection ID must not be empty")
 	}
@@ -122,7 +122,7 @@ func DeriveQUICInitialSecret(destinationConnectionID []byte) ([]byte, error) {
 // (32) bytes and is passed to DeriveQUICPacketKeys to obtain Initial packet
 // protection keys.
 func DeriveQUICInitialSecrets(destinationConnectionID []byte) (clientIn, serverIn []byte, err error) {
-	initialSecret, err := DeriveQUICInitialSecret(destinationConnectionID)
+	initialSecret, err := deriveQUICInitialSecret(destinationConnectionID)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -131,11 +131,11 @@ func DeriveQUICInitialSecrets(destinationConnectionID []byte) (clientIn, serverI
 	// derived from the public DCID + public RFC 9001 salt, but keep style
 	// consistent with the QUICPacketKeys.Zero / HandshakeSecrets.ZeroAll paths).
 	defer memsecure.ZeroBytes(initialSecret)
-	clientIn, err = HKDFExpandLabel(initialSecret, LabelQUICClientIn, nil, sm3.Size)
+	clientIn, err = hkdfExpandLabel(initialSecret, labelQUICClientIn, nil, sm3.Size)
 	if err != nil {
 		return nil, nil, fmt.Errorf("tls13gm: derive QUIC client initial secret: %w", err)
 	}
-	serverIn, err = HKDFExpandLabel(initialSecret, LabelQUICServerIn, nil, sm3.Size)
+	serverIn, err = hkdfExpandLabel(initialSecret, labelQUICServerIn, nil, sm3.Size)
 	if err != nil {
 		memsecure.ZeroBytes(clientIn)
 		return nil, nil, fmt.Errorf("tls13gm: derive QUIC server initial secret: %w", err)

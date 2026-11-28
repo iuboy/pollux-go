@@ -3,12 +3,12 @@ package https
 import (
 	"crypto/ecdsa"
 	"crypto/ed25519"
-	"crypto/elliptic"
 	"crypto/rsa"
 	"crypto/tls"
 
 	"github.com/emmansun/gmsm/sm2"
 
+	"github.com/iuboy/pollux-go/internal/curveid"
 	"github.com/iuboy/pollux-go/smx509"
 )
 
@@ -52,26 +52,6 @@ func (m Mode) String() string {
 	}
 }
 
-// isSM2Curve reports whether curve is the SM2 curve.
-//
-// Curve parameters are compared item by item rather than by interface
-// identity: gmsm and stdlib may expose distinct *elliptic.CurveParams-backed
-// instances for the same curve, so == on the Curve interface is unreliable.
-// Match by the SM2 curve's named parameters instead.
-func isSM2Curve(curve elliptic.Curve) bool {
-	if curve == nil {
-		return false
-	}
-	sm2Params := sm2.P256().Params()
-	gotParams := curve.Params()
-	return gotParams != nil && sm2Params != nil &&
-		gotParams.P.Cmp(sm2Params.P) == 0 &&
-		gotParams.N.Cmp(sm2Params.N) == 0 &&
-		gotParams.B.Cmp(sm2Params.B) == 0 &&
-		gotParams.Gx.Cmp(sm2Params.Gx) == 0 &&
-		gotParams.Gy.Cmp(sm2Params.Gy) == 0
-}
-
 // DetectMode inspects the given certificates and returns the appropriate mode.
 // Returns ModeTLCP if the sign certificate carries an SM2 key (private or
 // public), ModeTLS otherwise.
@@ -99,7 +79,7 @@ func DetectMode(signCert *tls.Certificate) Mode {
 		if pub == nil || pub.Curve == nil {
 			break // unjudgeable — fall through to the leaf-cert public key
 		}
-		if isSM2Curve(pub.Curve) {
+		if curveid.IsSM2(pub.Curve) {
 			return ModeTLCP
 		}
 		return ModeTLS
@@ -126,9 +106,9 @@ func DetectMode(signCert *tls.Certificate) Mode {
 	if pub, ok := leaf.PublicKey.(*ecdsa.PublicKey); ok {
 		// gmsm has no separate SM2 public-key type: parsed SM2 certificates
 		// expose their public key as *ecdsa.PublicKey on the SM2 curve, so the
-		// curve-parameter match below (isSM2Curve) is what detects them.
+		// curve-parameter match below (curveid.IsSM2) is what detects them.
 		// Typed-nil guard, same reasoning as the private-key arm above.
-		if pub != nil && isSM2Curve(pub.Curve) {
+		if pub != nil && curveid.IsSM2(pub.Curve) {
 			return ModeTLCP
 		}
 	}

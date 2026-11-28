@@ -229,6 +229,13 @@ func TestGMCryptoSetup_FullHandshake(t *testing.T) {
 // 回调（可为 nil）。
 func gmHandshakePair(t *testing.T, cb func(identity, psk []byte, ticketAgeAdd uint32, serverParams []byte)) (client, server *GMCryptoSetup) {
 	t.Helper()
+	return gmHandshakePairPrepared(t, cb, nil)
+}
+
+// gmHandshakePairPrepared 是 gmHandshakePair，外加一个在两端构造之后、握手
+// 开始之前执行的 prepare（可为 nil）。
+func gmHandshakePairPrepared(t *testing.T, cb func(identity, psk []byte, ticketAgeAdd uint32, serverParams []byte), prepare func(client, server *GMCryptoSetup)) (client, server *GMCryptoSetup) {
+	t.Helper()
 	cert, serverKey := gmTestServerCert(t)
 	connID := protocol.ParseConnectionID([]byte{0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x09})
 	clientTP := &wire.TransportParameters{MaxIdleTimeout: 10 * time.Second, ActiveConnectionIDLimit: 2}
@@ -249,6 +256,9 @@ func gmHandshakePair(t *testing.T, cb func(identity, psk []byte, ticketAgeAdd ui
 	}, clientTP, utils.DefaultLogger, protocol.Version1, cb)
 	if err != nil {
 		t.Fatalf("NewGMCryptoSetupClient: %v", err)
+	}
+	if prepare != nil {
+		prepare(client, server)
 	}
 
 	if err := client.StartHandshake(context.Background()); err != nil {

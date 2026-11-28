@@ -43,10 +43,17 @@ type ServerConfig struct {
 	// here is negotiated.
 	NextProtos []string
 	// SessionTicketKey optionally seeds the server's session-ticket encryption
-	// key (TEK). If nil, the Listener generates a random TEK on startup. For
-	// multi-replica deployments, inject the same key on every replica so tickets
-	// issued by one are resumable on another. The Listener rotates the TEK over
-	// time (current + previous) for forward secrecy.
+	// keys (TEKs). If nil, the Listener generates random keys (single-process
+	// only: another replica cannot decrypt such tickets).
+	//
+	// For multi-replica deployments inject the same seed on every replica: at
+	// least SessionTicketKeyLen (16) bytes carrying at least 128 bits of
+	// entropy. TEKs are then derived per rotation epoch from the seed with
+	// HKDF-SM3, so every replica holds the same key sequence at any instant
+	// regardless of when it started, and a ticket issued by one is resumable
+	// on all of them for its whole lifetime. The seed itself is never used as
+	// a key. Rotation keeps the keys of the current and the two previous
+	// epochs (1 h each) decryptable, which covers the 2 h ticket lifetime.
 	SessionTicketKey []byte
 	// AllowEarlyData lets the server accept 0-RTT from resuming clients. It MUST
 	// be paired with a non-nil AntiReplay; if AntiReplay is nil, 0-RTT is
@@ -149,7 +156,12 @@ func (c *ServerConfig) tls13ServerConfig(ticketKeys func() [][]byte) *tls13gm.Se
 	cfg.AllowEarlyData = allowEarly
 	if allowEarly {
 		cache := c.AntiReplay
-		cfg.EarlyDataAcceptor = func(psk []byte, realAge time.Duration) bool {
+		// appData is validated before this runs: the QUIC transport wraps the
+		// acceptor with its ValidFor0RTT check over the ticket's saved transport
+		// parameters (quic-go/internal/handshake.NewGMCryptoSetupServer), so an
+		// attempt refused on parameters never reaches the replay cache and the
+		// ticket keeps its single use.
+		cfg.EarlyDataAcceptor = func(psk, appData []byte, realAge time.Duration) bool {
 			// Defense in depth: a nil PSK means the offered ticket was declined
 			// by the server (tls13gm gates on this before calling the acceptor,
 			// but a callback cannot tell how it was invoked). 0-RTT keys derived

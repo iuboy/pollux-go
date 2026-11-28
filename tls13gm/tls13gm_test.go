@@ -46,7 +46,7 @@ func TestHKDFExpandLabel(t *testing.T) {
 	secret := make([]byte, 32)
 	label := "c hs traffic"
 	context := make([]byte, 32)
-	result, err := HKDFExpandLabel(secret, label, context, 32)
+	result, err := hkdfExpandLabel(secret, label, context, 32)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -57,8 +57,8 @@ func TestHKDFExpandLabel(t *testing.T) {
 
 func TestHKDFExpandLabel_Deterministic(t *testing.T) {
 	secret := make([]byte, 32)
-	r1, _ := HKDFExpandLabel(secret, "key", nil, 16)
-	r2, _ := HKDFExpandLabel(secret, "key", nil, 16)
+	r1, _ := hkdfExpandLabel(secret, "key", nil, 16)
+	r2, _ := hkdfExpandLabel(secret, "key", nil, 16)
 	if !bytes.Equal(r1, r2) {
 		t.Error("HKDF should be deterministic")
 	}
@@ -66,7 +66,7 @@ func TestHKDFExpandLabel_Deterministic(t *testing.T) {
 
 func TestDeriveSecret(t *testing.T) {
 	secret := make([]byte, 32)
-	result, err := DeriveSecret(secret, "derived", nil)
+	result, err := deriveSecret(secret, "derived", nil)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -32,6 +32,13 @@ func VerifyCertificate(cert *x509.Certificate, opts VerifyOptions) error {
 		if err := validateRootsAreCAs(opts.Roots); err != nil {
 			return err
 		}
+		// Same guard smx509.Verify applies: verifyStandard builds the chain
+		// with crypto/x509 directly, which on Go 1.26.x toolchains skips a
+		// host-bits IP name constraint just like gmsm does (see
+		// smx509.ErrUnsupportedNameConstraint).
+		if err := polluxSmx509.CheckNameConstraintSupport(opts.Roots.ToSMX509Pool(), intermediatesPool(opts)); err != nil {
+			return err
+		}
 
 		if IsSM2Certificate(cert) {
 			return verifySM2(cert, opts)

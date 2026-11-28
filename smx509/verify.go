@@ -43,10 +43,21 @@ type VerifyOptions struct {
 }
 
 // Verify verifies a certificate, automatically selecting the standard library
-// or gmsm/smx509 backend based on the key type.
+// or gmsm/smx509 backend: an SM2-keyed leaf signed with SM2-with-SM3 is
+// verified by gmsm/smx509; every other chain is offered to crypto/x509 first,
+// and an SM2-keyed leaf falls back to gmsm/smx509 if that fails.
 func Verify(cert *x509.Certificate, opts VerifyOptions) error {
 	if cert == nil {
 		return errors.New("smx509: nil certificate")
+	}
+
+	// Refuse before either backend builds a chain when a CA carries a
+	// constraint neither can be trusted to enforce (see
+	// ErrUnsupportedNameConstraint). This covers both the crypto/x509 branch
+	// and the gmsm branch below; the standard path is affected on Go 1.26.x
+	// toolchains, the SM2 path on every toolchain.
+	if err := CheckNameConstraintSupport(opts.Roots, opts.Intermediates); err != nil {
+		return err
 	}
 
 	// Block leaf-as-root: if the cert is self-signed and not in Roots, reject.
@@ -64,7 +75,18 @@ func Verify(cert *x509.Certificate, opts VerifyOptions) error {
 		return errSelfSignedLeaf
 	}
 
-	// Build standard x509.VerifyOptions from CertPool.
+	// crypto/x509 cannot check an SM2-with-SM3 signature, so for an SM2-keyed
+	// leaf carrying one its attempt always failed: go straight to gmsm instead
+	// of building a chain just to discard it. That is the only shortcut; every
+	// other chain is still verified by crypto/x509 first, and an SM2-keyed
+	// leaf still falls back to gmsm when that fails. Which chains verify is
+	// therefore exactly what it was before the dispatch existed (pinned by
+	// TestVerify_SM2KeyedLeafSignedByStandardCA).
+	if IsSM2PublicKey(cert.PublicKey) && IsSM2WithSM3Signed(cert) {
+		return verifySM2(cert, opts)
+	}
+
+	// Standard path: crypto/x509.
 	verifyOpts := x509.VerifyOptions{
 		DNSName:   opts.DNSName,
 		KeyUsages: opts.KeyUsages,
@@ -79,20 +101,15 @@ func Verify(cert *x509.Certificate, opts VerifyOptions) error {
 		verifyOpts.Intermediates = opts.Intermediates.toStdCertPool()
 	}
 
-	chains, err := cert.Verify(verifyOpts)
-	if err == nil && len(chains) > 0 {
+	_, err := cert.Verify(verifyOpts)
+	if err == nil {
 		return nil
 	}
-
 	// Standard verification failed; try gmsm/smx509 for SM2 certificates.
 	if IsSM2PublicKey(cert.PublicKey) {
 		return verifySM2(cert, opts)
 	}
-
-	if err != nil {
-		return err
-	}
-	return errNoCertChain
+	return err
 }
 
 // verifySM2 verifies an SM2 certificate using gmsm/smx509.
@@ -176,23 +193,6 @@ func verifySM2(cert *x509.Certificate, opts VerifyOptions) error {
 	return nil
 }
 
-// VerifyDualCertSignatures verifies the signature material of a TLCP dual
-// certificate pair (sign + encrypt): each certificate's chain — and hence its
-// issuer's signature — is verified against opts via [Verify], and the pairing
-// constraints (same issuer, same subject, correct key usage) are checked
-// first, since they need no trust material and their errors are the more
-// specific ones.
-//
-// The TLCP-mandated basic KeyUsage bits are enforced here regardless of
-// opts.KeyUsages: sign cert must carry DigitalSignature; enc cert must carry
-// KeyEncipherment, DataEncipherment, or KeyAgreement (three-KU acceptance set,
-// unified with cert.VerifyDualCertificate).
-//
-// opts applies to BOTH certificates (DNSName, Intermediates, CurrentTime);
-// opts.KeyUsages, when non-nil, applies to both on top of the built-in
-// sign/encrypt usage checks (nil defaults to ExtKeyUsageServerAuth, see
-// [VerifyOptions]). A nil error therefore guarantees both certificates carry
-// valid CA signatures and form a properly paired dual-certificate set.
 // VerifyDualCertPairing verifies ONLY the pairing constraints of a TLCP dual
 // certificate pair (sign + encrypt): same issuer, same subject, and the
 // TLCP-mandated key-usage bits. It performs no chain/signature verification —
@@ -233,6 +233,37 @@ func VerifyDualCertPairing(signCert, encCert *x509.Certificate) error {
 	return nil
 }
 
+// VerifyDualCertSignatures verifies the signature material of a TLCP dual
+// certificate pair (sign + encrypt): each certificate's chain — and hence its
+// issuer's signature — is verified against opts via [Verify], and the pairing
+// constraints (same issuer, same subject, correct key usage) are checked
+// first, since they need no trust material and their errors are the more
+// specific ones.
+//
+// The TLCP-mandated basic KeyUsage bits are enforced here regardless of
+// opts.KeyUsages: sign cert must carry DigitalSignature; enc cert must carry
+// KeyEncipherment, DataEncipherment, or KeyAgreement (three-KU acceptance set,
+// unified with cert.VerifyDualCertificate).
+//
+// opts applies to BOTH certificates (DNSName, Intermediates, CurrentTime);
+// opts.KeyUsages, when non-nil, applies to both on top of the built-in
+// VerifyDualCertSignatures verifies the signature material of a TLCP dual
+// certificate pair (sign + encrypt): each certificate's chain — and hence its
+// issuer's signature — is verified against opts via [Verify], and the pairing
+// constraints (same issuer, same subject, correct key usage) are checked
+// first, since they need no trust material and their errors are the more
+// specific ones.
+//
+// The TLCP-mandated basic KeyUsage bits are enforced here regardless of
+// opts.KeyUsages: sign cert must carry DigitalSignature; enc cert must carry
+// KeyEncipherment, DataEncipherment, or KeyAgreement (three-KU acceptance set,
+// unified with cert.VerifyDualCertificate).
+//
+// opts applies to BOTH certificates (DNSName, Intermediates, CurrentTime);
+// opts.KeyUsages, when non-nil, applies to both on top of the built-in
+// sign/encrypt usage checks (nil defaults to ExtKeyUsageServerAuth, see
+// [VerifyOptions]). A nil error therefore guarantees both certificates carry
+// valid CA signatures and form a properly paired dual-certificate set.
 func VerifyDualCertSignatures(signCert, encCert *x509.Certificate, opts VerifyOptions) error {
 	if err := VerifyDualCertPairing(signCert, encCert); err != nil {
 		return err

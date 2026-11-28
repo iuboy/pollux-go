@@ -6,7 +6,7 @@ import (
 	"testing"
 )
 
-// TestCCMAEAD_RFC8998_A2 verifies NewCCMAEAD against the SM4-CCM test vector
+// TestCCMAEAD_RFC8998_A2 verifies newCCMAEAD against the SM4-CCM test vector
 // from RFC 8998 Appendix A.2. Because the TLS 1.3 nonce is IV XOR seq_num and
 // seq_num 0 leaves the IV unchanged, using the vector's nonce as the fixed IV
 // with Seal(seqNum=0, ...) reproduces it exactly.
@@ -17,9 +17,9 @@ func TestCCMAEAD_RFC8998_A2(t *testing.T) {
 	ad, _ := hex.DecodeString("feedfacedeadbeeffeedfacedeadbeefabaddad2")
 	want, _ := hex.DecodeString("48af93501fa62adbcd414cce6034d895dda1bf8f132f042098661572e7483094fd12e518ce062c98acee28d95df4416bed31a2f04476c18bb40c84a74b97dc5b16842d4fa186f56ab33256971fa110f4")
 
-	a, err := NewCCMAEAD(key, iv)
+	a, err := newCCMAEAD(key, iv)
 	if err != nil {
-		t.Fatalf("NewCCMAEAD: %v", err)
+		t.Fatalf("newCCMAEAD: %v", err)
 	}
 	ct, err := a.Seal(0, plaintext, ad)
 	if err != nil {
@@ -47,9 +47,9 @@ func TestCCMAEAD_RFC8998_A2(t *testing.T) {
 func TestCCMAEAD_RoundTrip(t *testing.T) {
 	key := bytes.Repeat([]byte{0x11}, 16)
 	iv := bytes.Repeat([]byte{0x22}, 12)
-	a, err := NewCCMAEAD(key, iv)
+	a, err := newCCMAEAD(key, iv)
 	if err != nil {
-		t.Fatalf("NewCCMAEAD: %v", err)
+		t.Fatalf("newCCMAEAD: %v", err)
 	}
 	pt := []byte("SM4-CCM protects TLS 1.3 records")
 	aad := []byte("additional-data")

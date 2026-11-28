@@ -13,7 +13,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/iuboy/pollux-go/sm3"
 	"github.com/iuboy/pollux-go/tls13gm"
 )
 
@@ -244,32 +243,32 @@ func dialRFC8998EarlyData(conn net.Conn, serverName string, resumeIdentity, resu
 	}
 
 	// 0-RTT (RFC 8446 §2.3): when offering early data, send it under the
-	// client_early_traffic_secret before reading the server flight. The
-	// transcript hash here is Hash(ClientHello2). pollux's DeriveEarlyTrafficKeys
-	// returns QUIC packet keys; for the TLS record key we derive the secret and
-	// feed it through trafficAEAD.
+	// client_early_traffic_secret before reading the server flight. The engine
+	// exposes that secret next to the 0-RTT QUIC keys
+	// (HandshakeSecrets.ClientEarlyTrafficSecret); feed it through
+	// trafficAEAD for the TLS record key. earlyAEAD stays live so the
+	// EndOfEarlyData message can ride the same key sequence once the server
+	// accepts the early data.
 	acceptedEarly := false
+	var earlyAEAD *tls13gm.AEAD
+	var earlySeq uint64
 	if len(earlyData) > 0 {
-		earlySecret, err := tls13gm.DeriveEarlySecret(resumePSK)
-		if err != nil {
-			return nil, nil, false, fmt.Errorf("derive early secret: %w", err)
+		earlyTraffic := hs.Secrets().ClientEarlyTrafficSecret
+		if earlyTraffic == nil {
+			return nil, nil, false, fmt.Errorf("engine exposed no client early traffic secret for the 0-RTT ClientHello")
 		}
-		chHash := sm3.Sum(ch)
-		earlyTraffic, err := tls13gm.DeriveSecret(earlySecret, tls13gm.LabelClientEarlyTraffic, chHash[:])
-		if err != nil {
-			return nil, nil, false, fmt.Errorf("derive early traffic secret: %w", err)
-		}
-		earlyAEAD, err := trafficAEAD(earlyTraffic)
+		earlyAEAD, err = trafficAEAD(earlyTraffic)
 		if err != nil {
 			return nil, nil, false, fmt.Errorf("early traffic AEAD: %w", err)
 		}
-		sealed, err := sealRecord(earlyAEAD, 0, recTypeAppData, earlyData)
+		sealed, err := sealRecord(earlyAEAD, earlySeq, recTypeAppData, earlyData)
 		if err != nil {
 			return nil, nil, false, fmt.Errorf("seal 0-RTT: %w", err)
 		}
 		if err := writeRecord(conn, recTypeAppData, sealed); err != nil {
 			return nil, nil, false, fmt.Errorf("write 0-RTT: %w", err)
 		}
+		earlySeq++
 	}
 
 	hr := &handshakeReader{}
@@ -344,6 +343,28 @@ func dialRFC8998EarlyData(conn net.Conn, serverName string, resumeIdentity, resu
 			case tls13gm.HandshakeTypeFinished:
 				if err := hs.HandleServerFinished(msg); err != nil {
 					return nil, nil, false, fmt.Errorf("HandleServerFinished: %w", err)
+				}
+				// RFC 8446 §4.2.10/§4.4.4: with early_data accepted the client
+				// closes the 0-RTT phase with EndOfEarlyData — sent under the
+				// early traffic keys AFTER the server's Finished, and sitting
+				// in the transcript between the two Finished messages (the client's
+				// verify_data covers CH..server Finished including it). The
+				// engine is QUIC-oriented (RFC 9001 §8.3 carries no
+				// EndOfEarlyData), so the TLS record layer sends it here via
+				// SendEndOfEarlyData.
+				if earlyAEAD != nil && acceptedEarly {
+					eoe, err := hs.SendEndOfEarlyData()
+					if err != nil {
+						return nil, nil, false, fmt.Errorf("EndOfEarlyData: %w", err)
+					}
+					sealed, err := sealRecord(earlyAEAD, earlySeq, recTypeHandshake, eoe)
+					if err != nil {
+						return nil, nil, false, fmt.Errorf("seal EndOfEarlyData: %w", err)
+					}
+					if err := writeRecord(conn, recTypeAppData, sealed); err != nil {
+						return nil, nil, false, fmt.Errorf("write EndOfEarlyData: %w", err)
+					}
+					earlySeq++
 				}
 				if err := finishClientFlight(conn, hs); err != nil {
 					return nil, nil, false, err
@@ -818,7 +839,7 @@ func TestRFC8998_Tongsuo_0RTT(t *testing.T) {
 	cert, key := tongsuoGenSM2Cert(t, ts)
 	// -max_early_data 1024 + -early_data + -no_anti_replay (deterministic, no
 	// replay-window rejection).
-	cmd, port, srvLog, _ := startTongsuoServerNOpts(t, ts, cert, key, 2, 1024)
+	cmd, port, srvLog, keylogPath := startTongsuoServerNOpts(t, ts, cert, key, 2, 1024)
 	defer func() {
 		cmd.Process.Kill()
 		cmd.Wait()
@@ -848,7 +869,7 @@ func TestRFC8998_Tongsuo_0RTT(t *testing.T) {
 	}
 	defer conn2.Close()
 	earlyData := []byte("pollux-0rtt-payload")
-	_, _, acceptedEarly, err := dialRFC8998EarlyData(conn2, "localhost", identity, psk, ageAdd, earlyData)
+	hs2, cr2, acceptedEarly, err := dialRFC8998EarlyData(conn2, "localhost", identity, psk, ageAdd, earlyData)
 	if err != nil {
 		dumpServerLog(t, srvLog)
 		t.Fatalf("0-RTT resumption failed: %v", err)
@@ -857,8 +878,81 @@ func TestRFC8998_Tongsuo_0RTT(t *testing.T) {
 		dumpServerLog(t, srvLog)
 		t.Fatal("server did not accept 0-RTT (no early_data echo in EncryptedExtensions)")
 	}
-	// Reaching here: Tongsuo accepted pollux's 0-RTT (early_data echoed in EE)
-	// and completed the PSK-mode handshake. pollux-go 0-RTT is RFC 8998 interop.
+
+	// The client returning is not proof: a server stuck waiting for
+	// EndOfEarlyData aborts AFTER our final write, which this client never
+	// reads back. Probe the server's actual fate — it ships NewSessionTicket(s)
+	// under the application keys only after verifying the client's final
+	// flight; an aborted connection instead yields an alert or a close.
+	if err := awaitServerCompletion(t, conn2, hs2, srvLog); err != nil {
+		t.Fatalf("server side of the 0-RTT handshake did not complete: %v", err)
+	}
+
+	// Cross-check the early traffic secret against Tongsuo's keylog: proves
+	// pollux's client_early_traffic_secret derivation (RFC 8446 §7.1 "c e
+	// traffic") matches the peer's byte for byte.
+	time.Sleep(150 * time.Millisecond)
+	keylog, _ := os.ReadFile(keylogPath)
+	t.Logf("phase2 keylog:\n%s", keylog)
+	earlyLine := "CLIENT_EARLY_TRAFFIC_SECRET " + hexEncode(cr2) + " " + hexEncode(hs2.Secrets().ClientEarlyTrafficSecret)
+	if !strings.Contains(string(keylog), earlyLine) {
+		t.Fatalf("CLIENT_EARLY_TRAFFIC_SECRET not matched in Tongsuo keylog (client random %s).\nkeylog:\n%s", hexEncode(cr2), keylog)
+	}
+	// Reaching here: Tongsuo accepted pollux's 0-RTT (early_data echoed in EE),
+	// completed the PSK-mode handshake end-to-end, and derived the same early
+	// traffic secret. pollux-go 0-RTT is RFC 8998 interop.
+}
+
+// awaitServerCompletion reads records until a NewSessionTicket decrypts under
+// the application keys — the server's unconditional proof that it verified the
+// client's final flight and completed the handshake. Alerts are tried under
+// both the handshake and application keys and reported with their description.
+func awaitServerCompletion(t *testing.T, conn net.Conn, hs *tls13gm.ClientHandshaker, logPath string) error {
+	t.Helper()
+	srvApp, err := trafficAEAD(hs.Secrets().ServerApplicationTrafficSecret)
+	if err != nil {
+		return err
+	}
+	srvHS, err := trafficAEAD(hs.Secrets().ServerHandshakeTrafficSecret)
+	if err != nil {
+		return err
+	}
+	conn.SetDeadline(time.Now().Add(3 * time.Second))
+	defer conn.SetDeadline(time.Time{})
+	var appSeq, hsSeq uint64
+	for i := 0; i < 8; i++ {
+		rtype, frag, err := readRecord(conn)
+		if err != nil {
+			dumpServerLog(t, logPath)
+			return fmt.Errorf("no NewSessionTicket (record %d: %w) — server aborted or is stuck", i, err)
+		}
+		if rtype == recTypeCCS {
+			continue
+		}
+		pt, appErr := openRecord(srvApp, appSeq, rtype, frag)
+		if appErr == nil {
+			appSeq++
+		} else if hsPt, hsErr := openRecord(srvHS, hsSeq, rtype, frag); hsErr == nil {
+			pt, appErr = hsPt, nil
+			hsSeq++
+			// An alert decrypting under the handshake keys means the abort
+			// happened before the application keys were installed.
+			if rtype == 21 && len(hsPt) >= 2 {
+				return fmt.Errorf("server alert (handshake-keyed): desc=%d (%s)", hsPt[1], alertDesc(hsPt[1]))
+			}
+		}
+		if appErr != nil {
+			continue
+		}
+		if rtype == 21 && len(pt) >= 2 {
+			return fmt.Errorf("server alert: desc=%d (%s)", pt[1], alertDesc(pt[1]))
+		}
+		body := pt[:len(pt)-1] // strip trailing ContentType
+		if len(body) >= 4 && body[0] == 4 {
+			return nil // NewSessionTicket: server completed
+		}
+	}
+	return fmt.Errorf("no NewSessionTicket within 8 records — server did not complete")
 }
 
 // TestRFC8998_DialFixed dials a Tongsuo s_server at the port in $POLLUX_FIXED_PORT

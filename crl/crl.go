@@ -54,7 +54,10 @@ type GenerateOptions struct {
 	// RevokedCertificates 已撤销证书列表（如果为空则从存储获取）
 	RevokedCertificates []*RevokedCertificate
 
-	// Number CRL 序列号
+	// Number CRL 序列号。0（默认）表示自动递增：有持久序号源时向源取下一个，
+	// 否则取本生成器已签发编号 +1。非零为显式序号，必须大于本生成器已签发的
+	// 最大编号；配置了持久序号源（见 NumberSource）的生成器拒绝显式序号——
+	// 它无法对照源里的最大编号校验，重启后会放行编号回退的 CRL。
 	Number int
 }
 
@@ -92,6 +95,15 @@ type crlGenerator struct {
 	authority   Authority
 	cache       Cache
 	issuerKeyID string // 限定该生成器只覆盖此 issuer 签发的证书（空=全量，单 issuer 兼容）
+
+	// genMu 把一次生成整体串行化：取吊销列表 → 取序号 → 签名 → 发布四步在
+	// 同一临界区内按序完成。序号在取列表之后才分配，两次并发的生成会交错成：
+	// B 取到旧列表，A 取到含新吊销的列表，A 拿到较大序号并发布，随后 B 把
+	// 序号较小、列表较旧的 CRL 发布出去——刚吊销的证书从对外的 CRL 里消失，
+	// 直到下一次刷新（有效期是刷新间隔的两倍，这张漏撤销的 CRL 始终在有效
+	// 期内）。串行化后「取列表的顺序 = 序号顺序 = 发布顺序」。持锁期间会调用
+	// Authority 与 NumberSource：同一生成器的生成本来就应当逐次进行。
+	genMu sync.Mutex
 
 	mu             sync.RWMutex
 	lastCRL        []byte
@@ -241,6 +253,9 @@ func (g *crlGenerator) GenerateWithOptions(ctx context.Context, opts *GenerateOp
 	if opts == nil {
 		return nil, fmt.Errorf("crl: nil GenerateOptions")
 	}
+	// 整次生成串行化（见 genMu 字段注释）。nil 检查在前，这条错误路径不取锁。
+	g.genMu.Lock()
+	defer g.genMu.Unlock()
 	// 获取已撤销证书列表。
 	// len()==0 即回源存储：nil 与空切片一律视为"未指定"——空切片常来自
 	// JSON 反序列化产物，若据其签发"空名单"权威 CRL，所有已撤销证书会在
@@ -340,7 +355,7 @@ func (g *crlGenerator) GenerateWithOptions(ctx context.Context, opts *GenerateOp
 	//
 	// 并发安全：编号的读取+校验+回写必须在同一临界区内完成（autoUpdateLoop
 	// 与 HTTP Generate 并发时不违反单调/唯一）。持久源（numberSource，通常
-	// 是 DB）在锁外调用以避免持锁阻塞，锁内仍校验其返回值——DB 回退同样
+	// 是 DB）在 mu 锁外调用以避免持锁阻塞，锁内仍校验其返回值——DB 回退同样
 	// 被拒。签发失败会跳号（可接受，§5.2.3 只要求单调不要求连续）。
 	g.mu.Lock()
 	numberSource := g.numberSource
@@ -357,6 +372,13 @@ func (g *crlGenerator) GenerateWithOptions(ctx context.Context, opts *GenerateOp
 		} else {
 			effectiveNumber = g.crlNumber + 1
 		}
+	} else if numberSource != nil {
+		// 显式序号只能对照本进程的计数器校验。配置了持久序号源之后，已签发
+		// 的最大编号在源里——重启后本进程计数器归零，无从判断显式值是否回退。
+		// 此前放行：重启后一个过期的显式序号就能签出编号倒退的 CRL（严格依赖方
+		// 拒收；宽松依赖方接受一张可能基于旧列表的 CRL）。fail-closed 拒绝。
+		g.mu.Unlock()
+		return nil, fmt.Errorf("crl: 配置持久序号源后不接受显式 CRL number %d（无法对照已签发的最大编号校验）", effectiveNumber)
 	}
 	if effectiveNumber < 0 {
 		g.mu.Unlock()

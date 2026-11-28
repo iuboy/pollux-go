@@ -7,6 +7,8 @@ import (
 	"math/big"
 
 	gmsmSM2 "github.com/emmansun/gmsm/sm2"
+
+	"github.com/iuboy/pollux-go/internal/curveid"
 	"github.com/iuboy/pollux-go/internal/memsecure"
 )
 
@@ -15,13 +17,28 @@ var (
 	errNotOnCurve           = errors.New("sm2: point not on SM2 curve")
 )
 
+// onSM2Curve reports whether pub is a point on the SM2 curve. The curve is
+// matched by domain parameters, so a key whose Curve is a distinct instance
+// with the same parameters still qualifies.
+//
+// Both encoders below hand the point to crypto/elliptic together with the SM2
+// curve, and those functions panic on a point that is not on the curve they
+// are given. A standard P-256 key is an easy mix-up with an SM2 one, and the
+// panic went off at handshake time rather than where the key was configured.
+// The encoders return nil for such a key instead (no error in their signature,
+// and nil is already what they return for a nil key).
+func onSM2Curve(pub *ecdsa.PublicKey) bool {
+	return pub != nil && pub.X != nil && pub.Y != nil &&
+		curveid.IsSM2(pub.Curve) && pub.Curve.IsOnCurve(pub.X, pub.Y)
+}
+
 // CompressPublicKey compresses SM2 public key to 33 bytes (02/03 prefix + X coordinate).
+// It returns nil if pub is nil or is not a point on the SM2 curve.
 func CompressPublicKey(pub *ecdsa.PublicKey) []byte {
-	if pub == nil {
+	if !onSM2Curve(pub) {
 		return nil
 	}
-	curve := P256()
-	return elliptic.MarshalCompressed(curve, pub.X, pub.Y)
+	return elliptic.MarshalCompressed(P256(), pub.X, pub.Y)
 }
 
 // DecompressPublicKey decompresses compressed SM2 public key (33 bytes) to full public key.
@@ -45,8 +62,9 @@ func DecompressPublicKey(data []byte) (*ecdsa.PublicKey, error) {
 }
 
 // MarshalUncompressed serializes SM2 public key to uncompressed format (65 bytes: 04 + X + Y).
+// It returns nil if pub is nil or is not a point on the SM2 curve.
 func MarshalUncompressed(pub *ecdsa.PublicKey) []byte {
-	if pub == nil {
+	if !onSM2Curve(pub) {
 		return nil
 	}
 	return elliptic.Marshal(P256(), pub.X, pub.Y)
@@ -151,11 +169,14 @@ func BytesToPrivateKey(data []byte) (*PrivateKey, error) {
 	// any implementation that expects a field-element-width scalar.
 	scalarSize := (curve.Params().BitSize + 7) / 8
 	dBytes := make([]byte, scalarSize)
+	defer memsecure.ZeroBytes(dBytes) // the scalar in big-endian form
 	d.FillBytes(dBytes)
 	priv.PublicKey.X, priv.PublicKey.Y = curve.ScalarBaseMult(dBytes)
+	// FromECPrivateKey copies the ecdsa.PrivateKey struct by value, so the
+	// returned key's D is the very big.Int d — not a copy. Nothing is left
+	// over here, and d must NOT be zeroed after this call.
 	sm2Priv := new(gmsmSM2.PrivateKey)
-	_, err := sm2Priv.FromECPrivateKey(priv)
-	if err != nil {
+	if _, err := sm2Priv.FromECPrivateKey(priv); err != nil {
 		return nil, err
 	}
 	return sm2Priv, nil

@@ -125,11 +125,11 @@ func DefaultArgon2idParams() Argon2idParams {
 // selected by the hasher type (e.g. [PBKDF2SM3] for SM3); this struct only
 // holds the tunable cost parameters.
 type PBKDF2Params struct {
-	// Iterations. 200000 is the default for SM3/SHA-256 to match the
-	// ~100ms online-verification baseline. NIST SP 800-132 recommends at
-	// least 1000; OWASP recommends ≥600000 for PBKDF2-HMAC-SHA-256 as of
-	// 2023. SM3 is slower per iteration than SHA-256, so 200000 with SM3
-	// gives comparable wall-clock cost.
+	// Iterations. The default (DefaultPBKDF2SM3Params) is 600000, matching
+	// the OWASP 2023 floor for PBKDF2-HMAC-SHA-256 (≥600000); SM3 measures
+	// ~200ms per 600000-iteration derivation on 2026-era hardware, an
+	// online-verification cost comparable to the Argon2id default. NIST SP
+	// 800-132 recommends at least 1000.
 	Iterations int
 	// SaltLength in bytes. 16 is the standard.
 	SaltLength int
@@ -164,7 +164,7 @@ func (p PBKDF2Params) Validate() error {
 // DefaultPBKDF2SM3Params returns default PBKDF2-HMAC-SM3 parameters.
 func DefaultPBKDF2SM3Params() PBKDF2Params {
 	return PBKDF2Params{
-		Iterations: 200000,
+		Iterations: 600000,
 		SaltLength: 16,
 		KeyLength:  32,
 	}

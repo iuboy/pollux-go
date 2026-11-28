@@ -16,7 +16,7 @@ import (
 // carrying early_data whose PSK identity the server cannot decrypt is DECLINED
 // to a full handshake, and the server must NOT derive 0-RTT keys. Before the
 // fix, the early-data acceptance block ran with the nil (declined) PSK, feeding
-// DeriveEarlySecret's zero-IKM fallback — producing "0-RTT keys" that are a
+// deriveEarlySecret's zero-IKM fallback — producing "0-RTT keys" that are a
 // function of public data only, letting any attacker inject data the server
 // would decrypt and deliver.
 func TestServerHandshake_DeclinedPSKNoEarlyKeys(t *testing.T) {
@@ -29,7 +29,7 @@ func TestServerHandshake_DeclinedPSKNoEarlyKeys(t *testing.T) {
 	if err != nil {
 		t.Fatalf("EncryptSessionTicket: %v", err)
 	}
-	acceptAll := func([]byte, time.Duration) bool { return true }
+	acceptAll := func(psk, appData []byte, realAge time.Duration) bool { return true }
 
 	client, err := NewClientHandshakerWithConfig(ClientConfig{
 		DCID:                          dcid,
@@ -152,11 +152,11 @@ func TestHandleHelloRetryRequest_WithdrawsEarlyData(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read CH1: %v", err)
 	}
-	var ch1Msg ClientHelloMsg
+	var ch1Msg clientHelloMsg
 	if err := ch1Msg.unmarshalBody(body1); err != nil {
 		t.Fatalf("CH1 unmarshal: %v", err)
 	}
-	if !hasExtension(ch1Msg.Extensions, ExtensionTypeEarlyData) {
+	if !hasExtension(ch1Msg.Extensions, extensionTypeEarlyData) {
 		t.Fatal("CH1 must carry early_data")
 	}
 
@@ -176,17 +176,17 @@ func TestHandleHelloRetryRequest_WithdrawsEarlyData(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read CH2: %v", err)
 	}
-	var ch2Msg ClientHelloMsg
+	var ch2Msg clientHelloMsg
 	if err := ch2Msg.unmarshalBody(body2); err != nil {
 		t.Fatalf("CH2 unmarshal: %v", err)
 	}
-	if hasExtension(ch2Msg.Extensions, ExtensionTypeEarlyData) {
+	if hasExtension(ch2Msg.Extensions, extensionTypeEarlyData) {
 		t.Fatal("CH2 must NOT carry early_data (RFC 8446 §4.2.10)")
 	}
 	// PSK resumption itself survives the HRR: pre_shared_key stays the last
 	// extension, but its binder must now cover the HRR transcript prefix.
 	pskExt := ch2Msg.Extensions[len(ch2Msg.Extensions)-1]
-	if pskExt.Type != ExtensionTypePreSharedKey {
+	if pskExt.Type != extensionTypePreSharedKey {
 		t.Fatalf("CH2 last extension = %d, want pre_shared_key", pskExt.Type)
 	}
 	identities, binders, err := parsePreSharedKeyExtension(pskExt.Data)

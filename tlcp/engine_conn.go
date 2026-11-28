@@ -74,6 +74,11 @@ func (hmacSM3Size) Size() int { return 32 }
 const (
 	tlcpRecordHeaderLen = 5
 	tlcpMaxPlaintext    = 1 << 14 // 16384 bytes max record plaintext
+
+	// tlcpMaxEmptyRecords caps how many consecutive empty application-data
+	// records Read skips before treating the peer as misbehaving (the value
+	// OpenSSL uses).
+	tlcpMaxEmptyRecords = 32
 )
 
 // tlcpRecordType is the 1-byte content type in a record header.
@@ -620,6 +625,12 @@ type tlcpEngineConnectionState struct {
 
 // Read reads decrypted application data. A peer close_notify maps to io.EOF
 // (crypto/tls semantics); any other alert surfaces as an error.
+//
+// Empty application-data records carry nothing and are skipped: OpenSSL and
+// Tongsuo prefix the first application-data write after the handshake with an
+// empty record (the 1/n-1 split against CBC attacks), so every such peer sends
+// one. Returning on it surfaced io.EOF from the empty buffer and made a live
+// connection look closed by the peer.
 func (c *tlcpConn) Read(b []byte) (int, error) {
 	c.readMu.Lock()
 	defer c.readMu.Unlock()
@@ -628,6 +639,7 @@ func (c *tlcpConn) Read(b []byte) (int, error) {
 			return 0, err
 		}
 	}
+	emptyRecords := 0
 	for {
 		if c.input.Len() > 0 {
 			return c.input.Read(b)
@@ -642,6 +654,14 @@ func (c *tlcpConn) Read(b []byte) (int, error) {
 		}
 		switch typ {
 		case tlcpRecordApplicationData:
+			if len(payload) == 0 {
+				// A peer could otherwise keep this loop busy forever with
+				// empty records; cap the run like OpenSSL's MAX_EMPTY_RECORDS.
+				if emptyRecords++; emptyRecords > tlcpMaxEmptyRecords {
+					return 0, fmt.Errorf("tlcp: more than %d consecutive empty records", tlcpMaxEmptyRecords)
+				}
+				continue
+			}
 			// bytes.Buffer.Write never returns a non-nil error.
 			c.input.Write(payload)
 			return c.input.Read(b)

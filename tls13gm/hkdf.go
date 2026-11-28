@@ -6,18 +6,18 @@ import (
 	"github.com/iuboy/pollux-go/sm3"
 )
 
-// HKDFExpandLabel implements TLS 1.3 HKDF-Expand-Label with SM3.
-func HKDFExpandLabel(secret []byte, label string, context []byte, length int) ([]byte, error) {
+// hkdfExpandLabel implements TLS 1.3 HKDF-Expand-Label with SM3.
+func hkdfExpandLabel(secret []byte, label string, context []byte, length int) ([]byte, error) {
 	// RFC 8446: HkdfLabel.length is uint16 (0..65535).
 	if length <= 0 || length > 65535 {
-		return nil, fmt.Errorf("tls13gm: HKDFExpandLabel length must be 1..65535, got %d", length)
+		return nil, fmt.Errorf("tls13gm: hkdfExpandLabel length must be 1..65535, got %d", length)
 	}
 	// RFC 5869 / HKDF constraint: HKDF-Expand output cannot exceed 255 × hashLen.
 	// Provide a clear error here rather than letting the underlying sm3.HKDFExpand
 	// return a generic "length too large" message.
 	const maxHKDFExpandLen = 255 * sm3.Size // 255 × 32 = 8160
 	if length > maxHKDFExpandLen {
-		return nil, fmt.Errorf("tls13gm: HKDFExpandLabel length %d exceeds HKDF-Expand maximum of %d (255 × SM3 hash size)", length, maxHKDFExpandLen)
+		return nil, fmt.Errorf("tls13gm: hkdfExpandLabel length %d exceeds HKDF-Expand maximum of %d (255 × SM3 hash size)", length, maxHKDFExpandLen)
 	}
 	hkdfLabel, err := buildHKDFLabel(label, context, length)
 	if err != nil {
@@ -50,19 +50,19 @@ func buildHKDFLabel(label string, context []byte, length int) ([]byte, error) {
 	return result, nil
 }
 
-// DeriveSecret implements TLS 1.3 Derive-Secret with SM3.
+// deriveSecret implements TLS 1.3 Derive-Secret with SM3.
 //
 // transcriptHash MUST be the SM3 hash of the handshake transcript (i.e. a
-// Transcript.Sum() snapshot, 32 bytes), NOT the raw transcript bytes. RFC 8446
+// transcript.Sum() snapshot, 32 bytes), NOT the raw transcript bytes. RFC 8446
 // §7.1 defines Derive-Secret(secret, label, transcript) as
 // HKDF-Expand-Label(secret, label, Hash(transcript), Hash.length); the hash is
-// taken at the call site so it can be amortized via the incremental Transcript
+// taken at the call site so it can be amortized via the incremental transcript
 // digest instead of re-hashing the full buffer each time.
 //
-// In production handshake code, callers pass Transcript.Sum() (always 32
+// In production handshake code, callers pass transcript.Sum() (always 32
 // bytes). Some test vectors and non-transcript callers pass other context
 // bytes; we do not hard-enforce the 32-byte length to preserve that API
 // surface, but production callers MUST pass an SM3 digest.
-func DeriveSecret(secret []byte, label string, transcriptHash []byte) ([]byte, error) {
-	return HKDFExpandLabel(secret, label, transcriptHash, sm3.Size)
+func deriveSecret(secret []byte, label string, transcriptHash []byte) ([]byte, error) {
+	return hkdfExpandLabel(secret, label, transcriptHash, sm3.Size)
 }

@@ -73,14 +73,14 @@ func BenchmarkFullHandshake(b *testing.B) {
 	}
 }
 
-// BenchmarkTranscriptRehash quantifies the cost of the current Transcript design:
-// each DeriveSecret/Finished computation hashes the ENTIRE accumulated buffer from
+// BenchmarkTranscriptRehash quantifies the cost of the current transcript design:
+// each deriveSecret/Finished computation hashes the ENTIRE accumulated buffer from
 // scratch (sm3.Sum(t.buf)), instead of maintaining an incremental hash state. A
 // real handshake calls this ~8-10 times over a transcript that grows to ~1 KB.
 func BenchmarkTranscriptRehash(b *testing.B) {
 	// Simulate a late-handshake transcript (~1 KB: ClientHello+ServerHello+
 	// EncryptedExtensions+Certificate+CertificateVerify+Finished).
-	t := NewTranscript()
+	t := newTranscript()
 	body := make([]byte, 200)
 	for range 5 {
 		t.AddMessage(HandshakeTypeCertificate, body)
@@ -88,7 +88,7 @@ func BenchmarkTranscriptRehash(b *testing.B) {
 	b.ResetTimer()
 	b.ReportAllocs()
 	for range b.N {
-		// 8 full rehashes, as in DeriveSecret over the growing transcript.
+		// 8 full rehashes, as in deriveSecret over the growing transcript.
 		for range 8 {
 			_ = t.Sum()
 		}

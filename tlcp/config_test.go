@@ -1,7 +1,6 @@
 package tlcp
 
 import (
-	"crypto/tls"
 	"errors"
 	"os"
 	"path/filepath"
@@ -33,9 +32,6 @@ func TestNewConfig(t *testing.T) {
 	}
 	if len(c.CipherSuites) == 0 {
 		t.Error("default CipherSuites empty")
-	}
-	if c.MinVersion != tls.VersionTLS12 || c.MaxVersion != tls.VersionTLS12 {
-		t.Errorf("Min/MaxVersion = %d/%d, want TLS1.2", c.MinVersion, c.MaxVersion)
 	}
 }
 

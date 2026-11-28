@@ -61,6 +61,14 @@ func BuildServerTLSConfig(opts TLSProxyServerOptions) (*tls.Config, error) {
 		return nil, ErrNoCertificates
 	}
 
+	// Fail fast on a configuration that cannot work: verifying client
+	// certificates needs a CA pool to verify them against. At handshake time
+	// crypto/tls would reject every client, with an error that does not say
+	// why. The tlcp package refuses the same combination here too.
+	if opts.ClientCAs == nil && (opts.ClientAuth == tls.VerifyClientCertIfGiven || opts.ClientAuth == tls.RequireAndVerifyClientCert) {
+		return nil, errors.New("cert: ClientCAs is required when ClientAuth is VerifyClientCertIfGiven or RequireAndVerifyClientCert")
+	}
+
 	cfg := &tls.Config{
 		Certificates: copyCertificates(opts.Certificates),
 		NextProtos:   copyStrings(opts.NextProtos),

@@ -1,6 +1,7 @@
 package quicgm
 
 import (
+	"container/heap"
 	"sync"
 	"time"
 )
@@ -28,17 +29,19 @@ func (rejectingAntiReplayCache) Check([]byte, time.Duration) bool { return false
 // digest for `window`; attempts older than `maxAge` (typically the ticket
 // lifetime) are rejected as expired.
 //
-// Eviction is bucketed by expiry time (byExpiry): only the buckets whose
-// deadline has actually passed are dropped, so eviction costs O(expired
-// entries) — amortized O(1) per Check — instead of a full O(n) map scan that
-// would stall concurrent handshakes behind the mutex once per window.
+// Eviction is driven by a min-heap of (expiry, digest): a Check pops exactly
+// the entries whose deadline has passed, so its cost is O(log n) amortized
+// rather than a scan of the live set. (The previous bucketed map had to range
+// over every bucket on each Check; with nanosecond-precision expiries the
+// bucket count tracked the entry count, turning every Check into an O(n) walk
+// under the mutex.)
 type memoryAntiReplayCache struct {
-	mu       sync.Mutex
-	seen     map[string]int64   // digest -> expiry (unix nanos)
-	byExpiry map[int64][]string // expiry bucket -> digests expiring then
-	window   time.Duration
-	maxAge   time.Duration
-	now      func() time.Time
+	mu     sync.Mutex
+	seen   map[string]int64 // digest -> expiry (unix nanos)
+	expiry expiryHeap       // min-heap of expiryEntry, the eviction queue
+	window time.Duration
+	maxAge time.Duration
+	now    func() time.Time
 	// maxEntries bounds the live-set size: every distinct digest (each replay
 	// of a legitimately-issued ticket included) inserts and lives for the full
 	// window, so a long-window config under high resumption volume — or an
@@ -49,14 +52,29 @@ type memoryAntiReplayCache struct {
 	maxEntries int
 }
 
-// NewAntiReplayCache returns a process-local anti-replay cache. window is how
-// long a digest is remembered after first sight; maxAge is the maximum
-// acceptable ticket age (reject older tickets as expired).
-//
-// Returns a rejecting cache (rejects all 0-RTT) if window or maxAge is non-
-// positive, since a zero window would let the same digest be re-accepted
-// indefinitely (exp.After(now) with a zero expiry is always false), breaking
-// the anti-replay guarantee.
+// expiryEntry is one queued eviction: a digest and the instant its record
+// lapses.
+type expiryEntry struct {
+	exp int64
+	key string
+}
+
+// expiryHeap is a min-heap on exp (container/heap).
+type expiryHeap []expiryEntry
+
+func (h expiryHeap) Len() int           { return len(h) }
+func (h expiryHeap) Less(i, j int) bool { return h[i].exp < h[j].exp }
+func (h expiryHeap) Swap(i, j int)      { h[i], h[j] = h[j], h[i] }
+func (h *expiryHeap) Push(x any)        { *h = append(*h, x.(expiryEntry)) }
+func (h *expiryHeap) Pop() any {
+	old := *h
+	n := len(old)
+	e := old[n-1]
+	old[n-1] = expiryEntry{} // drop the string reference before shrinking
+	*h = old[:n-1]
+	return e
+}
+
 // DefaultAntiReplayMaxEntries is the default live-entry bound of the
 // process-local anti-replay cache. Each entry costs roughly a map slot + a
 // digest string; 1<<20 entries is on the order of a few hundred MB worst
@@ -70,6 +88,10 @@ const DefaultAntiReplayMaxEntries = 1 << 20
 // bound defaults to DefaultAntiReplayMaxEntries; at the bound, further 0-RTT
 // attempts are rejected (fail-safe) instead of growing the cache without
 // limit.
+//
+// For single-use semantics window must cover the whole period during which a
+// ticket may be used (maxAge, i.e. the ticket lifetime): once a digest has
+// been forgotten, the same ticket can fund another 0-RTT attempt.
 //
 // Returns a rejecting cache (rejects all 0-RTT) if window or maxAge is non-
 // positive, since a zero window would let the same digest be re-accepted
@@ -88,7 +110,6 @@ func NewAntiReplayCacheWithCap(window, maxAge time.Duration, maxEntries int) Ant
 	}
 	return &memoryAntiReplayCache{
 		seen:       make(map[string]int64),
-		byExpiry:   make(map[int64][]string),
 		window:     window,
 		maxAge:     maxAge,
 		now:        time.Now,
@@ -118,18 +139,20 @@ func (c *memoryAntiReplayCache) Check(digest []byte, age time.Duration) bool {
 	defer c.mu.Unlock()
 	now := c.now()
 	nowN := now.UnixNano()
-	// Lazy eviction: drop only the expiry buckets whose deadline has passed.
-	// Each Check touches at most the expired buckets, never the live set.
-	for expBucket, keys := range c.byExpiry {
-		if expBucket <= nowN {
-			for _, k := range keys {
-				if c.seen[k] <= nowN {
-					delete(c.seen, k)
-				}
-			}
-			delete(c.byExpiry, expBucket)
+
+	// Lazy eviction: pop exactly the entries whose deadline has passed. Each
+	// pop is O(log n); nothing is visited for entries that are still live.
+	// Because every Check drains the lapsed entries before it inserts, a
+	// digest whose record lapsed is always gone by the time it could be
+	// inserted again; the expiry comparison is what ties a heap entry to its
+	// record.
+	for len(c.expiry) > 0 && c.expiry[0].exp <= nowN {
+		e := heap.Pop(&c.expiry).(expiryEntry)
+		if exp, ok := c.seen[e.key]; ok && exp <= nowN {
+			delete(c.seen, e.key)
 		}
 	}
+
 	if exp, ok := c.seen[key]; ok && exp > nowN {
 		return false // replayed within the window
 	}
@@ -140,6 +163,6 @@ func (c *memoryAntiReplayCache) Check(digest []byte, age time.Duration) bool {
 	}
 	exp := now.Add(c.window).UnixNano()
 	c.seen[key] = exp
-	c.byExpiry[exp] = append(c.byExpiry[exp], key)
+	heap.Push(&c.expiry, expiryEntry{exp: exp, key: key})
 	return true
 }

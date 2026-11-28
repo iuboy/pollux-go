@@ -9,14 +9,14 @@ import (
 	"github.com/emmansun/gmsm/sm2"
 )
 
-// CurveSM2 is the TLS NamedCurve ID for the SM2 elliptic curve
+// curveSM2 is the TLS NamedCurve ID for the SM2 elliptic curve
 // as defined in RFC 8998 Section 4.
-const CurveSM2 uint16 = 0x0029
+const curveSM2 uint16 = 0x0029
 
-// CurveSM2KeySize is the byte length of a curveSM2 key share (uncompressed point).
-const CurveSM2KeySize = 65 // 0x04 + 32 + 32
+// curveSM2KeySize is the byte length of a curveSM2 key share (uncompressed point).
+const curveSM2KeySize = 65 // 0x04 + 32 + 32
 
-// GenerateCurveSM2KeyPair generates an SM2 key pair for use in TLS 1.3 key_share.
+// generateCurveSM2KeyPair generates an SM2 key pair for use in TLS 1.3 key_share.
 //
 // Since the Go 1.26 crypto modernization this function takes no randomness
 // source. The standard library now ignores caller-supplied io.Reader
@@ -25,11 +25,11 @@ const CurveSM2KeySize = 65 // 0x04 + 32 + 32
 // reader silently degrades key material at the most sensitive point of a
 // protocol. pollux-go aligns with that semantics: the ephemeral key is always
 // drawn from crypto/rand, and a caller cannot opt out.
-func GenerateCurveSM2KeyPair() (*sm2.PrivateKey, error) {
+func generateCurveSM2KeyPair() (*sm2.PrivateKey, error) {
 	return sm2.GenerateKey(rand.Reader)
 }
 
-// CurveSM2ECDHE computes the shared secret using SM2 ECDH.
+// curveSM2ECDHE computes the shared secret using SM2 ECDH.
 // privateKey is the local ephemeral SM2 private key.
 // peerPublic is the peer's SM2 public key from the key_share extension.
 //
@@ -44,7 +44,7 @@ func GenerateCurveSM2KeyPair() (*sm2.PrivateKey, error) {
 // peer points, the multiplication is constant-time, and the result is the
 // fixed-width 32-byte x-coordinate with the point at infinity rejected — so
 // the manual zero-padding of the shared secret is no longer needed.
-func CurveSM2ECDHE(privateKey *sm2.PrivateKey, peerPublic *ecdsa.PublicKey) ([]byte, error) {
+func curveSM2ECDHE(privateKey *sm2.PrivateKey, peerPublic *ecdsa.PublicKey) ([]byte, error) {
 	if privateKey == nil {
 		return nil, errors.New("tls13gm: privateKey is nil")
 	}
@@ -65,7 +65,7 @@ func CurveSM2ECDHE(privateKey *sm2.PrivateKey, peerPublic *ecdsa.PublicKey) ([]b
 	if peerPublic.Curve != sm2.P256() {
 		return nil, errors.New("tls13gm: peer public key is not on the SM2 curve")
 	}
-	// privateKey.D is populated by sm2.GenerateKey, but CurveSM2ECDHE is a public
+	// privateKey.D is populated by sm2.GenerateKey, but curveSM2ECDHE is a public
 	// API reachable from keys constructed via other means (unmarshal, zero-value
 	// declarations) where D may be nil. A nil D would panic inside gmsm's
 	// conversion below (big.Int method on nil receiver).

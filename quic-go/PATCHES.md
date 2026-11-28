@@ -1,6 +1,6 @@
 # quic-go fork — patch set relative to upstream
 
-**Upstream**: `github.com/quic-go/quic-go` v0.64.0
+**Upstream**: `github.com/quic-go/quic-go` v0.65.0 (commit `aa265c3f`)
 **Fork location**: `quic-go/` at the repo root (module name preserved as
 `github.com/quic-go/quic-go`, referenced via `replace` in the repo-root
 `go.mod`, so internal imports need no rewriting).
@@ -36,7 +36,6 @@ required to route into the GM hooks.
 | `internal/handshake/gm_crypto_setup_test.go` (v0.62.0 adaptation) | Comment sync only (the new event kinds; no assertion depended on the old single event). | v0.62.0 | ✅ done |
 | `internal/handshake/gm_updatable.go` (v0.64.0 adaptation) | Upstream removed `protocol.KeyUpdateInterval` (moved to a package-local `defaultKeyUpdateInterval` behind the `keyUpdateInterval` atomic). `shouldInitiateKeyUpdate` now reads `keyUpdateInterval.Load()` — which also fixes a pre-existing divergence: `SetKeyUpdateInterval` previously did not govern GM connections. | v0.64.0 | ✅ done |
 | `internal/handshake/gm_updatable.go` (3rd security review) | `Open()` key-phase mismatch branch rewritten to the upstream structure: a late previous-phase packet (local update, peer not switched yet) decrypts via `prevRcvKM` WITHOUT advancing the phase — the old code rolled on every mismatch, so each late packet desynchronized the phase further until the connection died; a claimed update is trial-opened with the next-phase keys first, and the RFC 9001 §6.1 "keys updated too quickly" check runs only AFTER AEAD authentication, so a single corrupted packet with a flipped phase bit now counts toward the integrity limit instead of deterministically tearing down the connection. Also fixes `rollKeys`'s `keyPhase ^= 1` enum toggle: with the iota layout `KeyPhaseUndefined=0/KeyPhaseZero=1/KeyPhaseOne=2`, the first update produced `KeyPhaseUndefined` and `AppendShortHeader` then wrote bit 0 ("no update") forever — GM key updates had never actually worked. | 3rd review | ✅ done |
-
 | `gm_hook.go` + `connection.go` + `server.go` + `transport.go` + `gm_config.go` (4th security review) | GM 构造错误不再 panic：hook 改返回 `(CryptoSetup, ok, error)`，`newConnection`/`newClientConnection` 增加 error 返回值——服务端 GM 构造失败按既有拒绝路径回 CONNECTION_REFUSED（单连接失败，进程存活），客户端 Dial 直接报错；`validateGMConfig` 在 Listen/Dial 构造期 fail-fast（GMSM4GCM=true 但对应视角 GMHandshakeConfig 缺失即报错）；hook 断言 QUIC v1（GM Initial keys 固定 v1 salt，见 tls13gm/quic_keys.go），非 v1 拒连。| 4th review | ✅ done |
 | `connection.go` (4th security review) | `SendDatagram`/`AddPath` 的 peerParams 读纳入 `peerParamsMutex` RLock 并补 nil-check（app goroutine vs 握手参数写入的竞争；此前 `supportsDatagrams` 在参数到达前还会 nil-deref）。| 4th review | ✅ done |
 | `internal/handshake/gm_crypto_setup.go` (4th security review) | `ClientSessionTicket()` 返回值与 `GMOnClientSessionTicket` 回调入参均为防御性拷贝（Close 的 Zero 不再波及调用方持有的副本）；回调移至 `stateMutex` 之外投递（每 NST 恰好一次），回调可安全调用本 CryptoSetup 的加锁方法。| 4th review | ✅ done |
@@ -49,6 +48,9 @@ required to route into the GM hooks.
 | `connection.go` + `streams_map.go` (0-RTT data race, quic-go#4303) | **Divergence in upstream core files** (beyond the usual hook sites): `peerParams` now carries a dedicated `sync.RWMutex` — app-goroutine readers (0-RTT stream creation via `newFlowController`, `ConnectionState`) read under RLock while the connection goroutine writes in `restoreTransportParameters`/`handleTransportParameters`; `streamsMap.supportsResetStreamAt` became `atomic.Bool` (read by stream-creation closures on app goroutines, written by `HandleTransportParameters`). Upstream v0.64.0 accesses both unsynchronized — the race is quic-go#4303, still open upstream; the fork's GM 0-RTT event timing made it fire deterministically under Go 1.26.9's race detector in CI (v0.5.1 main CI run). Conn-goroutine-only readers (`applyTransportParameters`, `maxPacketSize`, the `ValidForUpdate` check) deliberately stay lock-free. Expect an upstream fix to conflict here — prefer upstream's synchronization if it lands. | 3rd review follow-up | ✅ done |
 | `config.go` (v0.64.0 merge note) | Upstream dropped the `initialPacketSize` normalization block from `populateConfig` (InitialPacketSize fallback moved to the connection layer) and kept a direct `return &Config{...}`; the merge kept the fork's `cfg := / copyGMConfigFields / return cfg` wrapper over upstream's new literal body. | v0.64.0 | ✅ done |
 | `config.go` (v0.65.0 merge note) | Merge re-run with the correct three-way base (upstream `v0.64.0` tag) via `git merge-file` — the subtree squash merge-base (previous squash) is always one version stale, so a plain `git subtree pull` conflicts on every file the upstream touched since; ours-side files equal to `v0.64.0` were resolved to upstream wholesale, and the fork deltas (config wrapper, `interface.go` GM fields, `connection.go` peerParamsMutex + hooks, `streams_map.go` atomic, `config_test.go` GM field registration) were replayed cleanly (zero conflicts with the correct base). Upstream v0.65.0 moved `integrationtests/tools/israce` → `internal/israce` and deleted `http3/qlog/qlog_dir*`; `go.mod`/`go.sum` re-tidied with the fork's `pollux-go` require + replace block intact. | v0.65.0 | ✅ done |
+| `internal/handshake/gm_crypto_setup.go` (2026-11 review, T15) | **0-RTT admission order**: `NewGMCryptoSetupServer` wraps the caller's `EarlyDataAcceptor` so the ticket's saved transport parameters are checked *before* the acceptor runs. The acceptor quicgm installs records the attempt in the anti-replay cache, which makes the ticket single-use; an attempt whose saved parameters no longer admit 0-RTT is now refused without spending it. Test: `gm_0rtt_order_test.go`. | 2026-11 review | ✅ done |
+| `gm_hook.go` + `connection.go` + `internal/handshake/gm_updatable.go` (2026-11 review, T24) | **Key-phase retention follows the connection's RTT.** The previous key phase's receive keys are kept for 3 × PTO (RFC 9001 §6.1); a fixed 1s used to stand in for the PTO — longer than needed on fast paths and too short on a path with a PTO above 333ms. The two hooks take the connection's `rttStats` (one more argument at each `connection.go` call site) and hand them to the GM setup through `GMCryptoSetup.SetRTTStats`. Tests: `gm_keydrop_rtt_test.go`. | 2026-11 review | ✅ done |
+| `internal/handshake/gm_crypto_setup.go` (2026-11 review, T24) | **Missing transport parameters fail the handshake** with `TRANSPORT_PARAMETER_ERROR` (RFC 9001 §7.4), on both sides. It used to complete without them; the connection's `peerParams` then stayed nil and `newFlowController` dereferenced it as soon as the application opened a stream. Test: `gm_missing_tp_test.go`. | 2026-11 review | ✅ done |
 
 Note: `internal/handshake/crypto_setup.go` is **not** modified — the GM branch
 lives in `connection.go` (the call sites), not inside the `cryptoSetup` struct.
@@ -80,14 +82,40 @@ git remote add quic-go-upstream https://github.com/quic-go/quic-go.git
 git subtree pull --prefix=quic-go quic-go-upstream <new-tag> --squash
 ```
 
-If the merge conflicts, resolve in the patched files
-(`interface.go`, `config.go`, `connection.go` — the only upstream files the
-fork modifies, per the patch index above — and the `gm_*.go` additions, which
-are fork-only and rarely conflict), then:
+If the merge conflicts, resolve in the patched upstream files (the note under
+the patch index lists them: `interface.go`, `config.go`, `connection.go`,
+`streams_map.go`, plus `config_test.go`) and in the `gm_*.go` additions, which
+are fork-only and rarely conflict, then:
 
 ```bash
-go build ./... && go test ./...
+go build ./... && go test ./quic/ ./quicgm/ ./test/...
+(cd quic-go && go build ./... && go vet ./... && go test -race ./...)
 ```
 
 The upstream module name is unchanged, so the repo-root `go.mod` `replace` needs
 no edit unless the upstream tag in `require` should be bumped for clarity.
+
+After a merge that changes what the fork's tests need:
+
+```bash
+(cd quic-go && go mod tidy && go test -race ./...)   # own module: `./...` from the repo root skips it
+go test ./quic/ ./quicgm/ ./test/...
+```
+
+**Never fetch upstream tags into this repository.** Release tags here are
+`v0.1.<patch>-<rev>`, and the Release workflow starts on any `v*` tag pushed.
+An upstream tag such as `v0.66.0` fetched into the local repository would ride
+along with the next `git push --tags` and create a bogus release. The command
+above is safe — `git subtree pull` fetches the tag to `FETCH_HEAD` only — but a
+bare `git fetch quic-go-upstream` is not: it follows every upstream tag
+reachable from the fetched branch into local tags (checked with git 2.56). The
+setting below switches that off; apply it once per clone:
+
+```bash
+git config remote.quic-go-upstream.tagOpt --no-tags
+git tag -l 'v0.[6-9]*'   # must print nothing: release tags here are always v0.1.x-y
+```
+
+If upstream tags did leak, delete them locally — `git tag -d` only, never
+`git fetch --prune-tags`, which would delete this repository's own release
+tags (they do not exist upstream).

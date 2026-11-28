@@ -64,6 +64,12 @@ func TruncatePacketNumber(pn uint64, n PacketNumberLen) uint64 {
 // value, the largest packet number the receiver has acknowledged, and the
 // on-wire width n (RFC 9000 §17.1 "Sample Packet Number Decoding Algorithm").
 //
+// truncatedPN is reduced to its low 8*n bits first. The sample algorithm
+// assumes a value that fits the n-octet field; given a larger one it returns a
+// packet number outside the half-window around the expected value (15, 531, 1)
+// came back as 275 instead of 19 — a case its own fuzz target flags. The
+// masking changes nothing for a value read from an n-octet field.
+//
 // Arithmetic is performed in int64 (packet numbers are < 2^62, well within
 // range) to avoid uint64 underflow in the half-window comparisons.
 func DecodePacketNumber(largestAcked, truncatedPN uint64, n PacketNumberLen) uint64 {
@@ -74,6 +80,7 @@ func DecodePacketNumber(largestAcked, truncatedPN uint64, n PacketNumberLen) uin
 	pnWin := int64(1) << pnNBits
 	pnHwin := pnWin >> 1
 	pnMask := uint64(pnWin - 1)
+	truncatedPN &= pnMask
 
 	expected := int64(largestAcked) + 1
 	candidateU := uint64(expected)&^pnMask | truncatedPN

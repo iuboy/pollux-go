@@ -94,8 +94,11 @@ func (c *tlcpConn) clientHandshakeReal() error {
 	// so we can offer to resume. Binding SNI into the key prevents reusing a
 	// session authenticated under one server identity against a different
 	// service that shares the same IP (resume skips certificate verification).
+	// A session that negotiated a protocol this configuration no longer offers
+	// is left alone: resuming it could only yield a protocol the client would
+	// refuse below (RFC 7301 §3.6 — crypto/tls gates its offers the same way).
 	if config.sessionCache != nil && c.isClient {
-		if sess, ok := config.sessionCache.Get(sessionCacheKey(c.conn.RemoteAddr().String(), config.serverName)); ok && sess != nil && sessionFresh(sess) {
+		if sess, ok := config.sessionCache.Get(sessionCacheKey(c.conn.RemoteAddr().String(), config.serverName)); ok && sess != nil && sessionFresh(sess) && sessionProtocolAcceptable(sess, config.nextProtos) {
 			c.session = sess
 		}
 	}
@@ -181,6 +184,16 @@ func (c *tlcpConn) clientHandshakeReal() error {
 
 	// 2b. Resume branch: server echoed our sessionId and we have a matching
 	// cached session. Skip the full handshake and reuse the cached master secret.
+	//
+	// A server that resumes the session but names another application protocol
+	// violates RFC 7301 §3.6 (a resumed session keeps the protocol it was
+	// created with). The server has committed to resuming at this point, so a
+	// full handshake cannot replace it: abort, and drop the session.
+	if c.resumedSessionProtocolMismatch(&serverHello) {
+		got, want := serverHello.alpnProtocol, c.session.alpnProtocol
+		c.discardSession()
+		return fmt.Errorf("tlcp: server resumed the session with ALPN protocol %q, want %q (RFC 7301 §3.6)", got, want)
+	}
 	if c.serverResumedSession(&serverHello) {
 		if err := c.clientResumeHandshake(suite, hello, &serverHello, shData); err != nil {
 			c.discardSession()
@@ -415,13 +428,25 @@ func (c *tlcpConn) clientHandshakeReal() error {
 // serverResumedSession reports whether the server agreed to resume the session
 // the client offered. Requires a cached session, a non-empty echoed sessionId
 // in ServerHello, and that the two sessionIds match (GB/T 38636-2020 §6.4.5.3).
+// resumedSessionProtocolMismatch reports whether the server echoed this
+// client's sessionId — so it resumed the session — under another application
+// protocol than the one the session was created with.
+func (c *tlcpConn) resumedSessionProtocolMismatch(serverHello *tlcpServerHelloMsg) bool {
+	return c.session != nil &&
+		len(c.session.sessionID) > 0 &&
+		len(serverHello.sessionID) > 0 &&
+		bytes.Equal(serverHello.sessionID, c.session.sessionID) &&
+		serverHello.alpnProtocol != c.session.alpnProtocol
+}
+
 func (c *tlcpConn) serverResumedSession(serverHello *tlcpServerHelloMsg) bool {
 	return c.session != nil &&
 		len(c.session.sessionID) > 0 &&
 		len(serverHello.sessionID) > 0 &&
 		bytes.Equal(serverHello.sessionID, c.session.sessionID) &&
 		serverHello.version == c.session.version &&
-		serverHello.cipherSuite == c.session.cipherSuite
+		serverHello.cipherSuite == c.session.cipherSuite &&
+		serverHello.alpnProtocol == c.session.alpnProtocol
 }
 
 // discardSession removes the offered session from the cache after a failed
@@ -478,6 +503,7 @@ func (c *tlcpConn) createNewClientSession(serverHello *tlcpServerHelloMsg, maste
 		cipherSuite:      c.cipherSuite,
 		masterSecret:     msCopy,
 		peerCertificates: peerCertsCopy,
+		alpnProtocol:     c.clientProtocol,
 		createdAt:        time.Now(),
 	}
 	key := clientSessionKey(sess.sessionID)

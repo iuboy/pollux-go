@@ -36,7 +36,27 @@ type SessionState struct {
 	cipherSuite      uint16
 	masterSecret     []byte
 	peerCertificates [][]byte // DER list, role-dependent (client sees server certs)
-	createdAt        time.Time
+	// alpnProtocol is the application protocol negotiated when the session was
+	// created ("" for none). A resumed session keeps it: the server does not
+	// resume with another protocol, and the client refuses one that does.
+	alpnProtocol string
+	createdAt    time.Time
+}
+
+// sessionProtocolAcceptable reports whether a cached session may be offered
+// under a client configuration whose protocol list is protos: a session that
+// negotiated a protocol the client no longer offers is not (it could only
+// resume to a protocol the client would then refuse).
+func sessionProtocolAcceptable(sess *SessionState, protos []string) bool {
+	if sess.alpnProtocol == "" {
+		return true
+	}
+	for _, p := range protos {
+		if p == sess.alpnProtocol {
+			return true
+		}
+	}
+	return false
 }
 
 // sessionLifetime bounds how long a cached session may be resumed. TLCP
@@ -59,9 +79,10 @@ func (s *SessionState) clone() *SessionState {
 		return nil
 	}
 	out := &SessionState{
-		version:     s.version,
-		cipherSuite: s.cipherSuite,
-		createdAt:   s.createdAt,
+		version:      s.version,
+		cipherSuite:  s.cipherSuite,
+		alpnProtocol: s.alpnProtocol,
+		createdAt:    s.createdAt,
 	}
 	out.sessionID = append([]byte(nil), s.sessionID...)
 	out.masterSecret = append([]byte(nil), s.masterSecret...)

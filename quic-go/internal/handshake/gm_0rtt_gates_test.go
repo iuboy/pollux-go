@@ -133,7 +133,7 @@ func TestGMCryptoSetup_Allow0RTTConfigGate(t *testing.T) {
 		PrivateKey:        serverKey,
 		SessionTicketKeys: func() [][]byte { return [][]byte{tek} },
 		AllowEarlyData:    true,
-		EarlyDataAcceptor: func([]byte, time.Duration) bool { return true },
+		EarlyDataAcceptor: func(psk, appData []byte, realAge time.Duration) bool { return true },
 	}
 	connID := protocol.ParseConnectionID([]byte{0xF1, 0xF2, 0xF3, 0xF4, 0xF5, 0xF6, 0xF7, 0xF8})
 	serverTP := &wire.TransportParameters{MaxIdleTimeout: 20 * time.Second, ActiveConnectionIDLimit: 2}

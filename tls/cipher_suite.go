@@ -21,7 +21,10 @@ const (
 const (
 	// TLS_SM4_GCM_SM3 is the RFC 8998 §3 TLS 1.3 suite: SM4-GCM AEAD + SM3 hash.
 	// The bulk cipher is SM4 (not SM2); SM2 provides key exchange/signature separately.
-	TLS_SM4_GCM_SM3            = 0x00C6
+	TLS_SM4_GCM_SM3 = 0x00C6
+	// TLS_SM4_CCM_SM3 is registered (RFC 8998 §3 assigns the identifier) but not
+	// implemented: tls13gm negotiates TLS_SM4_GCM_SM3 only, and quicgm derives
+	// packet keys for that suite only.
 	TLS_SM4_CCM_SM3            = 0x00C7
 	ECDHE_SM2_WITH_SM4_GCM_SM3 = 0xE051
 	ECDHE_SM2_WITH_SM4_CBC_SM3 = 0xE011

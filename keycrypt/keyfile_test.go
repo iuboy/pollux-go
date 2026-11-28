@@ -10,8 +10,10 @@ import (
 	"crypto/x509"
 	"encoding/pem"
 	"errors"
+	"strings"
 	"testing"
 
+	"github.com/emmansun/gmsm/pkcs8"
 	"github.com/iuboy/pollux-go/sm2"
 )
 
@@ -153,10 +155,82 @@ func TestLoadEncryptedPrivateKey_InvalidPEM(t *testing.T) {
 func TestMarshalEncryptedPrivateKey_DifferentPasswordsDifferentPEM(t *testing.T) {
 	t.Parallel()
 	key := newTestSigner(t, "ecdsa-p256")
-	pem1, _ := MarshalEncryptedPrivateKey(key, "password-one")
-	pem2, _ := MarshalEncryptedPrivateKey(key, "password-two")
+	pem1, err := MarshalEncryptedPrivateKey(key, "password-one-is-longer")
+	if err != nil {
+		t.Fatalf("加密失败: %v", err)
+	}
+	pem2, err := MarshalEncryptedPrivateKey(key, "password-two-is-longer")
+	if err != nil {
+		t.Fatalf("加密失败: %v", err)
+	}
 	if string(pem1) == string(pem2) {
 		t.Error("不同密码应生成不同密文")
+	}
+}
+
+// TestMarshalEncryptedPrivateKey_MinPasswordLength 短于 MinPasswordLength 的口令被拒，
+// 恰到下限的通过。长度按 UTF-8 字节计：4 个汉字（12 字节）与 12 个 ASCII 字符等价。
+func TestMarshalEncryptedPrivateKey_MinPasswordLength(t *testing.T) {
+	t.Parallel()
+	key := newTestSigner(t, "ecdsa-p256")
+
+	for name, tc := range map[string]struct {
+		password string
+		refused  bool
+	}{
+		"1 byte":                      {password: "p", refused: true},
+		"8 bytes":                     {password: "12345678", refused: true},
+		"floor minus one":             {password: strings.Repeat("p", MinPasswordLength-1), refused: true},
+		"exactly the floor":           {password: strings.Repeat("p", MinPasswordLength)},
+		"3 CJK characters (9 bytes)":  {password: "密码密", refused: true},
+		"4 CJK characters (12 bytes)": {password: "密码密码"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			pemBytes, err := MarshalEncryptedPrivateKey(key, tc.password)
+			if tc.refused {
+				if !errors.Is(err, ErrPasswordTooShort) {
+					t.Fatalf("口令 %q: err = %v, want ErrPasswordTooShort", tc.password, err)
+				}
+				if pemBytes != nil {
+					t.Error("被拒的调用仍然返回了 PEM")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("口令 %q: %v", tc.password, err)
+			}
+			if _, err := LoadEncryptedPrivateKey(pemBytes, tc.password); err != nil {
+				t.Fatalf("口令 %q 写出的文件加载失败: %v", tc.password, err)
+			}
+		})
+	}
+}
+
+// TestLoadEncryptedPrivateKey_ShortPasswordStillLoads 升级前用短口令写出的文件仍然能加载：
+// 加载端不设下限，否则持有合法口令的人会被锁在外面，而这种 AES-256-GCM 方案没有第三方
+// 工具可以用来重新加密。
+func TestLoadEncryptedPrivateKey_ShortPasswordStillLoads(t *testing.T) {
+	t.Parallel()
+	key := newTestSigner(t, "ecdsa-p256")
+	const shortPassword = "pw"
+
+	// 绕过 MarshalEncryptedPrivateKey 的下限，按升级前的做法直接用 gmsm 写出。
+	der, err := pkcs8.MarshalPrivateKey(key, []byte(shortPassword), pbes2Encrypter)
+	if err != nil {
+		t.Fatalf("写出短口令文件失败: %v", err)
+	}
+	pemBytes := pem.EncodeToMemory(&pem.Block{Type: encryptedPEMType, Bytes: der})
+
+	got, err := LoadEncryptedPrivateKey(pemBytes, shortPassword)
+	if err != nil {
+		t.Fatalf("短口令文件应能加载: %v", err)
+	}
+	parsed, err := x509.ParsePKCS8PrivateKey(got)
+	if err != nil {
+		t.Fatalf("加载结果不是 PKCS#8: %v", err)
+	}
+	if gotKey, ok := parsed.(*ecdsa.PrivateKey); !ok || !gotKey.Equal(key) {
+		t.Fatalf("加载出的不是原密钥: %T", parsed)
 	}
 }
 

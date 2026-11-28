@@ -17,8 +17,32 @@
 //     layer. A QUIC transport feeds these messages through CRYPTO frames
 //     (RFC 9001); a TCP record layer could consume them the same way.
 //     Session tickets (EncryptSessionTicket/DecryptSessionTicket) and PSK
-//     derivation (DeriveResumptionMasterSecret/DeriveResumptionPSK) enable
+//     derivation (deriveResumptionMasterSecret/deriveResumptionPSK) enable
 //     resumption and 0-RTT.
+//
+// # What a transport uses
+//
+// A transport drives the engine through ClientHandshaker and ServerHandshaker,
+// and protects its own wire format with the keys it gets from two places:
+// HandshakeSecrets (the packet keys and the raw traffic secrets of each level)
+// and the derivations that turn a traffic secret into keys for that transport —
+// DeriveQUICPacketKeys, QUICKeyUpdate and HeaderProtectionMask for QUIC,
+// DeriveTrafficKeys for a TLS record layer. The handshake message types are
+// exported because a transport routes messages by type. One message the
+// engine itself never produces is EndOfEarlyData: a QUIC transport carries no
+// such message (RFC 9001 §8.3), while a TLS record layer doing 0-RTT sends
+// SendEndOfEarlyData after the server's Finished (RFC 8446 §4.2.10) — the
+// method records it in the transcript so the client's Finished covers it.
+//
+// Everything behind them is not exported: the key-schedule steps (early,
+// handshake and master secrets, HKDF-Expand-Label), the extension numbers, the
+// transcript and the message encodings. As in crypto/tls, they are
+// implementation details of this package and change with its security fixes.
+//
+// # Cipher suites
+//
+// The engine negotiates TLS_SM4_GCM_SM3 only. TLS_SM4_CCM_SM3 is a registered
+// identifier, not a supported suite.
 //
 // Transport scope. The handshake engine is transport-agnostic: it does not
 // include a TLS record layer, Dial, or Listen over TCP. The QUIC connection

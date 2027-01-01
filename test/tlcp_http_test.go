@@ -51,12 +51,15 @@ func TestTLCPServerLoadFromFile(t *testing.T) {
 		Handler: echoHandler(),
 	}
 
-	err := opts.LoadTLCPCertificates(
-		certPath("sm2_sign_cert.pem"), certPath("sm2_sign_key.pem"),
-		certPath("sm2_enc_cert.pem"), certPath("sm2_enc_key.pem"),
+	// PEM-bytes load: checked-in keys carry git's 0644 mode (only the exec
+	// bit is tracked), rejected by the strict file-based loader on fresh
+	// clones. LoadTLCPCertificates docs sanction reading the file yourself.
+	err := opts.LoadTLCPCertificatesFromPEM(
+		readCert(t, "sm2_sign_cert.pem"), readCert(t, "sm2_sign_key.pem"),
+		readCert(t, "sm2_enc_cert.pem"), readCert(t, "sm2_enc_key.pem"),
 	)
 	if err != nil {
-		t.Fatalf("LoadTLCPCertificates: %v", err)
+		t.Fatalf("LoadTLCPCertificatesFromPEM: %v", err)
 	}
 	if opts.SignCert == nil || opts.EncCert == nil {
 		t.Error("certificates should be loaded")

@@ -96,9 +96,13 @@ func TestHybridAutoDetect(t *testing.T) {
 		Handler: echoHandler(),
 	}
 
-	err := opts.LoadTLCPCertificates(
-		certPath("sm2_sign_cert.pem"), certPath("sm2_sign_key.pem"),
-		certPath("sm2_enc_cert.pem"), certPath("sm2_enc_key.pem"),
+	// Load via PEM bytes: checked-in key files carry git's 0644 mode (git
+	// records only the exec bit), which the strict keyfile.OwnerOnly gate in
+	// the file-based loader rejects on any fresh clone. LoadTLCPCertificates
+	// docs sanction reading the file yourself for this case.
+	err := opts.LoadTLCPCertificatesFromPEM(
+		readCert(t, "sm2_sign_cert.pem"), readCert(t, "sm2_sign_key.pem"),
+		readCert(t, "sm2_enc_cert.pem"), readCert(t, "sm2_enc_key.pem"),
 	)
 	if err != nil {
 		t.Fatal(err)

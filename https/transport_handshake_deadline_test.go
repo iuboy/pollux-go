@@ -9,6 +9,7 @@ import (
 	"context"
 	"errors"
 	"net"
+	"runtime"
 	"testing"
 	"time"
 
@@ -17,20 +18,38 @@ import (
 
 // blackHoleListener 返回一个只接受连接、不回任何字节的监听器：客户端
 // ClientHello 发出后握手读取将一直阻塞，直到 deadline（或其缺失）生效。
+//
+// 已接受的连接由各自的 goroutine 持有到用例结束，Cleanup 先关监听器、等
+// accept 循环退出，再由这些 goroutine 关闭连接。引用不能丢：net.Conn 的 netFD
+// 带 finalizer，一旦不可达，下一次 GC 就关闭 fd，客户端随即读到
+// connection reset，握手在 deadline 之前失败——何时撞上 GC 不定，全量运行时
+// 偶发。
 func blackHoleListener(t *testing.T) net.Addr {
 	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = ln.Close() })
+	stopped := make(chan struct{})
+	t.Cleanup(func() {
+		_ = ln.Close()
+		<-stopped
+	})
 	go func() {
+		defer close(stopped)
 		for {
 			conn, err := ln.Accept()
 			if err != nil {
 				return
 			}
-			_ = conn // 吞掉连接：不读、不回、不关
+			// 不读、不回，持有 conn 直到 accept 循环退出。
+			go func() {
+				<-stopped
+				_ = conn.Close()
+			}()
+			// accept 后强制一次 GC：conn 若不可达，这一轮的 finalizer 就会关掉
+			// 它的 fd。把「引用被丢」的回归固定成必现，不再靠全量运行碰运气。
+			runtime.GC()
 		}
 	}()
 	return ln.Addr()

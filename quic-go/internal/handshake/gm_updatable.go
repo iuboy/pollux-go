@@ -1,12 +1,15 @@
 // gm_updatable.go is the 1-RTT AEAD with QUIC key update support (RFC 9001 §6).
 // It replaces the P0 gmShortSealer/gmShortOpener (fixed key phase) for 1-RTT
 // packets and implements both ShortHeaderSealer and ShortHeaderOpener. Key
-// rotation is driven by tls13gm.QUICKeyUpdate; the send/rcv AEADs and header
-// protectors are rebuilt each phase from the derived QUIC packet keys.
+// rotation is driven by tls13gm.QUICKeyUpdate: the send/rcv AEADs are rebuilt
+// each phase from the derived QUIC packet keys, while the header protection
+// keys stay the ones derived from the initial 1-RTT traffic secrets (RFC 9001
+// §5.4).
 
 package handshake
 
 import (
+	"crypto/cipher"
 	"fmt"
 	"time"
 
@@ -21,17 +24,27 @@ import (
 // count after which the first key update is initiated (exercises the mechanism).
 const gmFirstKeyUpdateInterval uint64 = 100
 
-// gmAEADInvalidPacketLimit is the AEAD integrity limit for SM4-GCM
-// (128-bit authentication tag): the maximum number of packets that may fail
-// authentication before the connection is closed, denying a limitless
-// decryption oracle (RFC 9001 §6.6).
-const gmAEADInvalidPacketLimit uint64 = 1 << 36
+// gmIntegrityLimit is the AEAD integrity limit for SM4-GCM (128-bit
+// authentication tag): the same bound upstream derives for AES-GCM-class
+// suites (cipher_suite.IntegrityLimit). The 1-RTT opener's effective limit is
+// gmIntegrityLimit − 4×InvalidPacketLimitLongHeader: the four long-header
+// keys each carry their own InvalidPacketLimitLongHeader budget (RFC 9001
+// §6.6 counts failures across all keys; each long-header key's own counter is
+// bounded in gm_sealer.go), mirroring upstream updatable_aead.go.
+const gmIntegrityLimit uint64 = 1 << 52
 
 // gmUpdatableAEAD is the 1-RTT AEAD with key update. It implements
 // ShortHeaderSealer and ShortHeaderOpener. One instance serves as both the
 // sealer and opener for a connection's 1-RTT level.
 type gmUpdatableAEAD struct {
 	sendKM, rcvKM *gmKeyMaterial // current phase send / receive
+	// sendHP and rcvHP are the connection's header protection keys (RFC 9001
+	// §5.4: "The same header protection key is used for the duration of the
+	// connection, with the value not changing after a key update"). Only the
+	// packet protection keys roll: the peer reads the key phase bit — and with
+	// it the fact of our update — from under the header protection key it
+	// already holds.
+	sendHP, rcvHP cipher.Block
 	prevRcvKM     *gmKeyMaterial // previous phase receive (for packet-number echo)
 	// nextRcvKM 是下一 key phase 的接收密钥材料，随构造与每次 rollKeys 预
 	// 构建（对齐上游预构建模型，第四轮审计 #5）：key phase 不符的包直接用
@@ -53,7 +66,6 @@ type gmUpdatableAEAD struct {
 	largestAcked       protocol.PacketNumber
 	firstSent          protocol.PacketNumber
 	firstRcvd          protocol.PacketNumber
-	highestRcvdPN      protocol.PacketNumber
 	numSent            uint64
 	numRcvd            uint64
 	invalidPacketCount uint64
@@ -103,6 +115,8 @@ func newGMUpdatableAEAD(sendKeys, rcvKeys *tls13gm.QUICPacketKeys, sendSecret, r
 	return &gmUpdatableAEAD{
 		sendKM:             sendKM,
 		rcvKM:              rcvKM,
+		sendHP:             sendKM.hp,
+		rcvHP:              rcvKM.hp,
 		nextRcvKM:          nextRcvKM,
 		nextSendSecret:     nextSend,
 		nextRcvSecret:      nextRcv,
@@ -110,8 +124,7 @@ func newGMUpdatableAEAD(sendKeys, rcvKeys *tls13gm.QUICPacketKeys, sendSecret, r
 		firstSent:          protocol.InvalidPacketNumber,
 		firstRcvd:          protocol.InvalidPacketNumber,
 		largestAcked:       protocol.InvalidPacketNumber,
-		highestRcvdPN:      protocol.InvalidPacketNumber,
-		invalidPacketLimit: gmAEADInvalidPacketLimit,
+		invalidPacketLimit: gmIntegrityLimit - 4*protocol.InvalidPacketLimitLongHeader,
 	}, nil
 }
 
@@ -236,7 +249,7 @@ func (u *gmUpdatableAEAD) Seal(dst, src []byte, pn protocol.PacketNumber, ad []b
 }
 
 func (u *gmUpdatableAEAD) EncryptHeader(sample []byte, firstByte *byte, pnBytes []byte) {
-	applyGMHeaderMask(u.sendKM.hp, false, sample, firstByte, pnBytes)
+	applyGMHeaderMask(u.sendHP, false, sample, firstByte, pnBytes)
 }
 
 func (u *gmUpdatableAEAD) Overhead() int { return u.sendKM.aead.Overhead() }
@@ -259,13 +272,12 @@ func (u *gmUpdatableAEAD) KeyPhase() protocol.KeyPhaseBit {
 // --- ShortHeaderOpener ---
 
 func (u *gmUpdatableAEAD) DecryptHeader(sample []byte, firstByte *byte, pnBytes []byte) {
-	applyGMHeaderMask(u.rcvKM.hp, false, sample, firstByte, pnBytes)
+	applyGMHeaderMask(u.rcvHP, false, sample, firstByte, pnBytes)
 }
 
-func (u *gmUpdatableAEAD) DecodePacketNumber(wirePN protocol.PacketNumber, wirePNLen protocol.PacketNumberLen) protocol.PacketNumber {
-	return protocol.DecodePacketNumber(wirePNLen, u.highestRcvdPN, wirePN)
-}
-
+// Open implements ShortHeaderOpener. Packet-number decoding is owned by the
+// packetUnpacker since upstream v0.67.0, so the opener receives the decoded
+// packet number and carries no packet-number state.
 func (u *gmUpdatableAEAD) Open(dst, src []byte, rcvTime monotime.Time, pn protocol.PacketNumber, kp protocol.KeyPhaseBit, ad []byte) ([]byte, error) {
 	// Key-drop deadline (RFC 9001 §6.1): previous-phase keys are retained for
 	// a bounded window only. Upstream mirrors this with prevRcvAEADExpiry.
@@ -319,11 +331,8 @@ func (u *gmUpdatableAEAD) Open(dst, src []byte, rcvTime monotime.Time, pn protoc
 		}
 		// rollKeys reset the per-phase bookkeeping; this packet is the first
 		// one received under the new phase (upstream sets
-		// firstRcvdWithCurrentKey here).
+		// lowestRcvdWithCurrentKey here).
 		u.firstRcvd = pn
-		if pn > u.highestRcvdPN {
-			u.highestRcvdPN = pn
-		}
 		// The peer initiated this update: it is safe to schedule dropping the
 		// previous generation's keys now (upstream startKeyDropTimer).
 		u.startKeyDropTimer(rcvTime)
@@ -350,9 +359,6 @@ func (u *gmUpdatableAEAD) Open(dst, src []byte, rcvTime monotime.Time, pn protoc
 			u.startKeyDropTimer(rcvTime)
 		}
 		u.firstRcvd = pn
-	}
-	if pn > u.highestRcvdPN {
-		u.highestRcvdPN = pn
 	}
 	return append(dst, pt...), nil
 }
@@ -416,5 +422,6 @@ func (u *gmUpdatableAEAD) Zero() {
 	tls13gm.ZeroBytes(u.nextRcvSecret)
 	u.nextSendSecret, u.nextRcvSecret = nil, nil
 	u.sendKM, u.rcvKM, u.prevRcvKM, u.nextRcvKM = nil, nil, nil, nil
+	u.sendHP, u.rcvHP = nil, nil
 	u.prevRcvKMExpiry = 0
 }

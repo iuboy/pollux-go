@@ -168,6 +168,27 @@ v0.61.0–v0.64.0（quic-go 跟随）标签已从仓库（本地与 GitHub）移
   （RFC 9001 §7.4）。
 - **quic-go fork：上一阶段密钥固定保留 3 秒**：改为按连接的 RTT 统计取 3×PTO（RFC 9001 §6.1），与上游
   一致。原先在 PTO 超过 333ms 的链路上会过早丢弃旧密钥，迟到的包无法解密。
+- **quic-go fork：GM 连接在 QUIC 密钥更新处永久卡死**：`gmUpdatableAEAD` 让头部保护密钥跟着流量密钥一起
+  轮换，违反 RFC 9001 §5.4（头部保护密钥整个连接不变）。先到更新阈值的一端轮换之后，对端用旧密钥解不开
+  新包的头部——读不到 key phase 位，也就无法识别并跟进这次更新。双向数据包从此全部以
+  `payload_decrypt_error` 丢弃，直到空闲超时。流量大头在单侧的连接（日志、遥测上报）必然触发：累计约
+  10 万个 1-RTT 包，即第一次按间隔触发的更新。头部保护密钥现在在构造时取定、整个连接不变，与上游
+  `updatableAEAD` 一致。测试：`gm_updatable_test.go` 走完整头部保护路径的轮换往返；
+  `integrationtests/self/gm_key_update_test.go` 是本仓库第一条在真实 socket 上跑 GM 连接的用例。
+- **quic-go fork：GM 握手不重组跨 CRYPTO 帧的握手消息，带 SNI 的客户端连不上**：`GMCryptoSetup.HandleMessage`
+  把每个 CRYPTO 帧的内容直接交给 `tls13gm` 解析，而 QUIC 允许握手消息在任意两个字节之间被切开。客户端只要
+  配了 ServerName（开启证书校验时 `tls13gm` 要求必须有），quic-go 就会刻意在 SNI 中间把 ClientHello 拆成
+  3 个 CRYPTO 帧；服务端读到第一片即报 `truncated handshake type 1 body`，以 `INTERNAL_ERROR` 关闭连接。
+  也就是说，**开启证书校验的客户端配置此前连不上任何服务端**，能连上的只有 `InsecureSkipVerify`（不带
+  SNI）。反方向还有第二个触发点：服务端证书超过约 1 KiB 时，它的 flight 跨多个 Handshake 包，客户端同样
+  失败（`truncated handshake type 11 body`）。现在 `GMCryptoSetup` 按加密级别暂存未到齐的消息，凑齐再
+  解析（RFC 9001 §4.1 把这件事交给 TLS 实现，上游交给 `crypto/tls`）。暂存总是拷贝（`HandleMessage` 的
+  接口不承诺入参切片在调用之后仍然有效），在加密级别被丢弃或连接关闭时释放；长度超过每类型上限的消息在 4 字节头部到达时即被
+  拒绝，不暂存其正文，且 QUIC 层每个加密级别的 CRYPTO 流本来就有 16 KiB 上限
+  （`protocol.MaxCryptoStreamOffset`）。**错误文案变化**：`tls13gm.ReadHandshakeMessage` 的两个截断
+  错误现在带 `tls13gm: incomplete handshake message:` 前缀，原文保留在后半段。测试：
+  `internal/handshake/gm_fragment_test.go`（每条握手消息按 1–7 字节切片投递、走完整个握手；暂存上限）；
+  `integrationtests/self/gm_handshake_test.go`（带证书校验的 SNI 握手；10 KiB 证书跨 9 个 Handshake 包）。
 - **tlcp：一条空应用数据记录就被当成对端关闭**：`Read` 把空记录写进空缓冲区后直接返回，`bytes.Buffer`
   对空缓冲区报 `io.EOF`。OpenSSL/Tongsuo 在握手后的第一次应用数据写之前总会发一条空记录（empty record
   prefix），所以与 Tongsuo 的应用数据此前两个方向都不通。现在 `Read` 跳过空记录，连续空记录上限 32
@@ -251,6 +272,10 @@ v0.61.0–v0.64.0（quic-go 跟随）标签已从仓库（本地与 GitHub）移
 - `cert/tlcp`（新子包）：`certtlcp.Options` + `certtlcp.BuildConfig`，见上。
 - `smx509.ErrUnsupportedNameConstraint`、`smx509.CheckNameConstraintSupport`、`smx509.IsSM2WithSM3Signed`。
 - `tls13gm.TicketBinding`、`(*tls13gm.ServerHandshaker).ServerName`。
+- `tls13gm.ErrIncompleteHandshakeMessage`：`ReadHandshakeMessage` 在入参只是某条握手消息的开头（不足
+  4 字节头部，或头部声明的正文未到齐）时返回的哨兵错误，用 `errors.Is` 匹配。它不表示协议违规，供
+  传输层区分「等剩余部分」与「这条消息永远不可能合法」——声明长度超过每类型上限仍是普通错误，先于
+  截断判断。quic-go fork 的握手重组依赖它，见上。
 - `tls13gm.HandshakeSecrets.ClientEarlyTrafficSecret`：0-RTT 的原始流量密钥（client_early_traffic_secret），
   与 0-RTT 包密钥同时给出。TLS 记录层的用法是 `DeriveTrafficKeys` 加 `NewAEAD`，与握手级、应用级流量密钥
   的用法一致；此前的互通测试要自己重算密钥调度才能得到它。**行为变化**：这个密钥现在保留到
@@ -277,6 +302,18 @@ v0.61.0–v0.64.0（quic-go 跟随）标签已从仓库（本地与 GitHub）移
 - `internal/keyfile`：私钥文件权限规则的唯一实现，`cert`、`https`、`tlcp` 的文件加载器共用。
 - `keycrypt.MinPasswordLength`、`keycrypt.ErrPasswordTooShort`：加密口令的下限（12 字节）与低于下限时
   返回的错误，见 Breaking。
+- **`keycrypt` 信封加密**（`keycrypt/envelope.go`，新文件）：主密钥环 `keycrypt.Keyring` 对任意数据做
+  信封加密——每条密文带一把随机数据密钥，由主密钥经 HKDF 派生的密钥加密密钥包裹（AES-256-GCM 用
+  HKDF-SHA256，SM4-GCM 用 HKDF-SM3）。环里第一把主密钥是当前密钥，其余只用于解密与被重新包裹，所以
+  轮换主密钥不必解密任何数据：`Rewrap` 只换包裹层，数据密文原样保留。此前的 keycrypt 只能加密私钥
+  落盘（PKCS#8 PBES2），数据库口令、通知渠道凭据这类数据没有可用的接口，各调用方只能自行实现。
+  密文格式带版本与体制字节，主密钥标识取密钥加密密钥摘要的前 8 字节；解密失败只给三种哨兵错误
+  （`ErrEnvelopeMalformed`、`ErrEnvelopeKeyUnknown`、`ErrEnvelopeDecrypt`），不区分是哪一层失败。
+  `NewKeyring` 会清零入参的主密钥切片，与一次性加密函数“密钥用后即清”的约定一致，还要再用这把主
+  密钥的调用方须先复制。导出项：`Cipher`、`CipherAES256GCM`、`CipherSM4GCM`、`KeyIDSize`、
+  `EnvelopeTextPrefix`、`Keyring` 及其 `Seal`、`Open`、`Rewrap`、`NeedsRewrap`、`SealText`、`OpenText`、
+  `CurrentKeyID`、`Cipher`、`Close`，`NewKeyring`、`GenerateMasterKey`、`EncodeEnvelope`、
+  `DecodeEnvelope`、`Zero`，七个错误哨兵。
 - [SECURITY.md](SECURITY.md)：私密漏洞上报渠道与响应目标。
 - CI：`go mod tidy -diff`（根模块与 `quic-go/` 各查一次）；quic-go fork 的测试在 CI 上以 `-race` 运行
   （此前只在本地跑）；PR 上的 API diff（只报告不阻断，输出即破坏性变更清单的来源）；每周一次

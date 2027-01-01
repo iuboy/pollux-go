@@ -110,13 +110,16 @@ func (s *gmLongSealer) EncryptHeader(sample []byte, firstByte *byte, pnBytes []b
 func (s *gmLongSealer) Overhead() int { return s.km.aead.Overhead() }
 
 // gmLongOpener implements LongHeaderOpener for Initial and Handshake packets.
+// Packet-number decoding is owned by the packetUnpacker since upstream
+// v0.67.0 (it tracks the largest per-level packet number itself), so the
+// opener carries no packet-number state.
 type gmLongOpener struct {
-	km            *gmKeyMaterial
-	isLong        bool
-	highestRcvdPN protocol.PacketNumber
+	km     *gmKeyMaterial
+	isLong bool
 	// invalidPacketCount bounds the pre-1-RTT decryption oracle (RFC 9001
-	// §6.6): Initial/Handshake/0-RTT openers previously had no integrity
-	// limit, so garbage packets burned unbounded SM4-GCM Open CPU.
+	// §6.6): each long-header key has its own InvalidPacketLimitLongHeader
+	// budget, mirroring upstream aead.go — the keys are dropped long before an
+	// attacker could forge that many packets.
 	invalidPacketCount uint64
 }
 
@@ -124,21 +127,14 @@ func (o *gmLongOpener) DecryptHeader(sample []byte, firstByte *byte, pnBytes []b
 	applyGMHeaderMask(o.km.hp, o.isLong, sample, firstByte, pnBytes) // XOR is self-inverse
 }
 
-func (o *gmLongOpener) DecodePacketNumber(wirePN protocol.PacketNumber, wirePNLen protocol.PacketNumberLen) protocol.PacketNumber {
-	return protocol.DecodePacketNumber(wirePNLen, o.highestRcvdPN, wirePN)
-}
-
 func (o *gmLongOpener) Open(dst, src []byte, pn protocol.PacketNumber, ad []byte) ([]byte, error) {
 	pt, err := o.km.aead.Open(uint64(pn), src, ad)
 	if err != nil {
 		o.invalidPacketCount++
-		if o.invalidPacketCount >= gmAEADInvalidPacketLimit {
+		if o.invalidPacketCount >= protocol.InvalidPacketLimitLongHeader {
 			return nil, &qerr.TransportError{ErrorCode: qerr.AEADLimitReached}
 		}
 		return nil, ErrDecryptionFailed
-	}
-	if pn > o.highestRcvdPN {
-		o.highestRcvdPN = pn
 	}
 	return append(dst, pt...), nil
 }
@@ -155,19 +151,16 @@ type gmShortSealer struct {
 
 func (s *gmShortSealer) KeyPhase() protocol.KeyPhaseBit { return s.kp }
 
-// gmShortOpener implements ShortHeaderOpener for 1-RTT packets.
+// gmShortOpener implements ShortHeaderOpener for 1-RTT packets. Like
+// gmLongOpener it carries no packet-number state (decoding lives in the
+// packetUnpacker since upstream v0.67.0).
 type gmShortOpener struct {
-	km            *gmKeyMaterial
-	highestRcvdPN protocol.PacketNumber
-	kp            protocol.KeyPhaseBit
+	km *gmKeyMaterial
+	kp protocol.KeyPhaseBit
 }
 
 func (o *gmShortOpener) DecryptHeader(sample []byte, firstByte *byte, pnBytes []byte) {
 	applyGMHeaderMask(o.km.hp, false, sample, firstByte, pnBytes)
-}
-
-func (o *gmShortOpener) DecodePacketNumber(wirePN protocol.PacketNumber, wirePNLen protocol.PacketNumberLen) protocol.PacketNumber {
-	return protocol.DecodePacketNumber(wirePNLen, o.highestRcvdPN, wirePN)
 }
 
 func (o *gmShortOpener) Open(dst, src []byte, _ monotime.Time, pn protocol.PacketNumber, kp protocol.KeyPhaseBit, ad []byte) ([]byte, error) {
@@ -180,9 +173,6 @@ func (o *gmShortOpener) Open(dst, src []byte, _ monotime.Time, pn protocol.Packe
 	pt, err := o.km.aead.Open(uint64(pn), src, ad)
 	if err != nil {
 		return nil, ErrDecryptionFailed
-	}
-	if pn > o.highestRcvdPN {
-		o.highestRcvdPN = pn
 	}
 	return append(dst, pt...), nil
 }

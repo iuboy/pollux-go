@@ -1,17 +1,17 @@
 module github.com/iuboy/pollux-go
 
-go 1.26.11
+go 1.27.5
 
 require (
-	github.com/emmansun/gmsm v0.45.4
-	github.com/golang-jwt/jwt/v5 v5.3.1
-	github.com/quic-go/quic-go v0.65.0
-	golang.org/x/crypto v0.59.0
+	github.com/emmansun/gmsm v0.45.7
+	github.com/golang-jwt/jwt/v5 v5.4.0
+	github.com/quic-go/quic-go v0.67.0
+	golang.org/x/crypto v0.62.0
 )
 
 require (
-	golang.org/x/net v0.63.0 // indirect
-	golang.org/x/sys v0.50.0 // indirect
+	golang.org/x/net v0.65.0 // indirect
+	golang.org/x/sys v0.51.0 // indirect
 )
 
 // Route C: vendored quic-go fork. Adds a GMCryptoSetup implementation of the

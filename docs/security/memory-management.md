@@ -50,6 +50,7 @@ sealed, _ := sm4.SealRandomNonce(key, plaintext, aad)
 | `sm2/envelope.go`     | SM2 信封              | SM4 内容加密密钥 `sm4Key`                        |
 | `sm2/compress.go`     | 公钥压缩              | 压缩中间态 `s.bytes`（归还池前）                 |
 | `smx509/cert.go`      | PKCS#8 / 证书密钥派生 | `derivedKey`                                     |
+| `keycrypt/envelope.go` | 信封加密              | 数据密钥、HKDF 的 PRK、`NewKeyring` 入参的主密钥；密钥加密密钥由 `Keyring.Close` 清零；`Open` 返回的明文由调用方经 `keycrypt.Zero` 清零 |
 
 Route C 握手与 QUIC 包保护：
 

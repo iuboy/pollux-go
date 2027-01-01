@@ -70,8 +70,8 @@ func gmAccepted0RTTServerPair(t *testing.T) (client, server *GMCryptoSetup) {
 }
 
 // TestGMCryptoSetup_0RTTCodecsCached 锁定 B1:Get0RTTOpener/Sealer 返回缓存
-// 实例;opener 的 highestRcvdPN 随包推进,跨 2 字节截断窗口的包号经
-// DecodePacketNumber 正确重建(此前每包重建 opener,基线恒为 0)。
+// 实例(每包重建会重复派生密钥材料)。包号基线自上游 v0.67.0 起由
+// packetUnpacker 持有,opener 不再携带包号状态,缓存的意义是零重复派生。
 func TestGMCryptoSetup_0RTTCodecsCached(t *testing.T) {
 	client, server := gmAccepted0RTTServerPair(t)
 
@@ -84,7 +84,7 @@ func TestGMCryptoSetup_0RTTCodecsCached(t *testing.T) {
 		t.Fatalf("Get0RTTOpener(2nd): %v", err)
 	}
 	if opener1 != opener2 {
-		t.Fatal("Get0RTTOpener 必须返回缓存实例(每包重建会丢失 highestRcvdPN)")
+		t.Fatal("Get0RTTOpener 必须返回缓存实例(每包重建会重复派生密钥)")
 	}
 
 	sealer1, err := client.Get0RTTSealer()
@@ -99,10 +99,7 @@ func TestGMCryptoSetup_0RTTCodecsCached(t *testing.T) {
 		t.Fatal("Get0RTTSealer 必须返回缓存实例")
 	}
 
-	// 功能验证:QUIC 包号解码只容忍 ±2^15 重排序,缺陷在跨 epoch 边界
-	// 显形——先开 pn=1 再开 pn=65535(推进 highestRcvdPN 跨过 2 字节
-	// epoch),随后 wire 2 字节 pn=10 应重建为 65546;每包重建的 opener
-	// 基线恒为 0,会错误地解出 10。
+	// 功能验证:缓存的 opener/sealer 真正可用——seal 后经同一 opener 开回。
 	ad := []byte("gm-0rtt-ad")
 	ct1 := sealer1.Seal(nil, []byte("pn-1"), 1, ad)
 	if _, err := opener1.Open(nil, ct1, 1, ad); err != nil {
@@ -111,9 +108,6 @@ func TestGMCryptoSetup_0RTTCodecsCached(t *testing.T) {
 	ct2 := sealer1.Seal(nil, []byte("pn-65535"), 65535, ad)
 	if _, err := opener1.Open(nil, ct2, 65535, ad); err != nil {
 		t.Fatalf("open pn=65535: %v", err)
-	}
-	if got := opener1.DecodePacketNumber(10, protocol.PacketNumberLen2); got != 65546 {
-		t.Fatalf("跨 epoch 包号重建 = %d, want 65546(缓存 opener 的 highestRcvdPN 基线失效)", got)
 	}
 }
 
@@ -193,7 +187,8 @@ func TestGMUpdatable_ZeroWipesSecrets(t *testing.T) {
 }
 
 // TestGMLongOpener_IntegrityLimit 锁定 B6:长包头 opener(Initial/Handshake/
-// 0-RTT)计入 AEAD 认证失败,达到上限返回 AEADLimitReached(此前无界)。
+// 0-RTT)计入 AEAD 认证失败,每个长头密钥各自的 InvalidPacketLimitLongHeader
+// 预算用尽后返回 AEADLimitReached(此前无界),对齐上游 aead.go 的方案。
 func TestGMLongOpener_IntegrityLimit(t *testing.T) {
 	keys, err := tls13gm.DeriveQUICPacketKeys(bytes32(0xE3))
 	if err != nil {
@@ -207,7 +202,7 @@ func TestGMLongOpener_IntegrityLimit(t *testing.T) {
 	if _, err := opener.Open(nil, garbage, 1, []byte("ad")); !errors.Is(err, ErrDecryptionFailed) {
 		t.Fatalf("垃圾密文应返回 ErrDecryptionFailed, got %v", err)
 	}
-	opener.invalidPacketCount = gmAEADInvalidPacketLimit - 1
+	opener.invalidPacketCount = protocol.InvalidPacketLimitLongHeader - 1
 	_, err = opener.Open(nil, garbage, 2, []byte("ad"))
 	var terr *qerr.TransportError
 	if !errors.As(err, &terr) || terr.ErrorCode != qerr.AEADLimitReached {

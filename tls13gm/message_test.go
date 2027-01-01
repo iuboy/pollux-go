@@ -2,6 +2,7 @@ package tls13gm
 
 import (
 	"bytes"
+	"errors"
 	"testing"
 )
 
@@ -212,7 +213,9 @@ func TestClientHello_RejectsTrailing(t *testing.T) {
 // TestReadHandshakeMessage_SizeLimit pins the per-type body limits — 64 KiB for
 // every message, 256 KiB for Certificate, as in crypto/tls. The check runs on
 // the declared length, so an oversized header is rejected before its body is
-// buffered.
+// buffered, and as a violation rather than as ErrIncompleteHandshakeMessage: a
+// transport that buffers until a message is complete relies on that to bound
+// what it holds.
 func TestReadHandshakeMessage_SizeLimit(t *testing.T) {
 	header := func(msgType uint8, length int) []byte {
 		return []byte{msgType, byte(length >> 16), byte(length >> 8), byte(length)}
@@ -233,13 +236,20 @@ func TestReadHandshakeMessage_SizeLimit(t *testing.T) {
 		if err != nil || len(body) != c.limit || n != 4+c.limit {
 			t.Errorf("%s at %d bytes: len(body) = %d, n = %d, err = %v; want accepted", c.name, c.limit, len(body), n, err)
 		}
-		// One byte over, header only: rejected on the declared length.
-		if _, _, _, err := ReadHandshakeMessage(header(c.msgType, c.limit+1)); err == nil {
-			t.Errorf("%s declaring %d bytes: accepted; want rejected", c.name, c.limit+1)
+		// One byte over, header only: rejected on the declared length, and not
+		// reported as merely incomplete.
+		if _, _, _, err := ReadHandshakeMessage(header(c.msgType, c.limit+1)); err == nil || errors.Is(err, ErrIncompleteHandshakeMessage) {
+			t.Errorf("%s declaring %d bytes: err = %v; want rejected on the declared length", c.name, c.limit+1, err)
+		}
+		// One byte short of the limit, all but that byte present: within the
+		// limit, so the only thing wrong is that the message is incomplete.
+		short := append(header(c.msgType, c.limit), bytes.Repeat([]byte{0}, c.limit-1)...)
+		if _, _, _, err := ReadHandshakeMessage(short); !errors.Is(err, ErrIncompleteHandshakeMessage) {
+			t.Errorf("%s one byte short of %d: err = %v; want ErrIncompleteHandshakeMessage", c.name, c.limit, err)
 		}
 	}
 	// Certificate's larger allowance does not carry over to other types.
-	if _, _, _, err := ReadHandshakeMessage(header(HandshakeTypeFinished, maxCertificateMsgBody)); err == nil {
-		t.Errorf("Finished declaring %d bytes: accepted; want rejected", maxCertificateMsgBody)
+	if _, _, _, err := ReadHandshakeMessage(header(HandshakeTypeFinished, maxCertificateMsgBody)); err == nil || errors.Is(err, ErrIncompleteHandshakeMessage) {
+		t.Errorf("Finished declaring %d bytes: err = %v; want rejected on the declared length", maxCertificateMsgBody, err)
 	}
 }

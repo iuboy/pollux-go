@@ -76,17 +76,43 @@ type GMCryptoSetup struct {
 	// 释放 stateMutex 之后按序逐条投递给回调（见其注释）。stateMutex 保护。
 	pendingSessionTickets []*clientSessionTicketEvent
 
+	// partialHandshake holds, per encryption level, the bytes of a handshake
+	// message that has not arrived in full. HandleMessage gets whatever the
+	// CRYPTO stream has contiguous at its read offset, once per CRYPTO frame,
+	// and a message may be cut anywhere between two calls: the client splits
+	// its ClientHello on purpose when it carries an SNI (crypto_stream.go), and
+	// a server flight outgrows a packet once its certificate passes about 1 KiB.
+	// Upstream leaves this buffering to crypto/tls (RFC 9001 §4.1); tls13gm
+	// parses whole messages only, so it is done here.
+	//
+	// A stored value is always a copy owned by this struct. HandleMessage's
+	// contract says nothing about how long the caller's slice stays valid
+	// (upstream hands it to crypto/tls, which copies it), so a leftover that
+	// has to outlive the call is not kept by reference. It is bounded twice
+	// over: the connection's crypto streams hold at most
+	// protocol.MaxCryptoStreamOffset (16 KiB) per level in the first place,
+	// and within that a header declaring more than tls13gm's per-type limit
+	// fails the handshake as soon as those 4 bytes are in, so the body of such
+	// a message is never buffered. Whatever is held is released when the level
+	// is dropped or the connection is closed.
+	//
+	// Guarded by stateMutex in HandleMessage and Close. DiscardInitialKeys and
+	// SetHandshakeConfirmed drop their level from the connection's run loop,
+	// the goroutine HandleMessage runs on, like the codecs they discard next to
+	// it.
+	partialHandshake map[protocol.EncryptionLevel][]byte
+
 	// Packet-protection codecs, populated lazily as keys become available.
 	initialSealer   LongHeaderSealer
 	initialOpener   LongHeaderOpener
 	handshakeSealer LongHeaderSealer
 	handshakeOpener LongHeaderOpener
 	// zeroRTTSealer/zeroRTTOpener cache the 0-RTT codecs. They were formerly
-	// rebuilt on every Get call, resetting the opener's highestRcvdPN per
-	// packet: 1/2-byte truncated packet numbers then decoded against a zero
-	// baseline, the reconstructed header no longer matched the AEAD AAD, and
-	// 0-RTT packets silently failed decryption once the peer's PN exceeded
-	// the truncation window (upstream caches zeroRTTOpener likewise).
+	// rebuilt on every Get call, re-deriving the QUIC packet keys and SM4 key
+	// schedules per packet (an attacker-inflatable CPU cost; upstream caches
+	// zeroRTTOpener likewise). Since upstream v0.67.0 the opener carries no
+	// packet-number state (decoding lives in the packetUnpacker), so caching
+	// is purely about avoiding repeated key derivation.
 	// Guarded by stateMutex (get-or-build from the packet-handling goroutine).
 	zeroRTTSealer LongHeaderSealer
 	zeroRTTOpener LongHeaderOpener
@@ -152,6 +178,7 @@ func NewGMCryptoSetupClient(
 		// 深拷贝切断与调用方 ClientConfig.ResumptionAppData 的别名
 		// （与 tls13gm 构造器的切片拷贝语义一致）。
 		restoredParamsRaw: append([]byte(nil), clientCfg.ResumptionAppData...),
+		partialHandshake:  make(map[protocol.EncryptionLevel][]byte),
 	}
 	if err := g.initInitialKeys(hs.Secrets()); err != nil {
 		return nil, err
@@ -204,12 +231,13 @@ func NewGMCryptoSetupServer(
 		return nil, err
 	}
 	g := &GMCryptoSetup{
-		perspective: protocol.PerspectiveServer,
-		version:     version,
-		logger:      logger,
-		serverHs:    hs,
-		ourParams:   tp,
-		events:      make([]Event, 0, 8),
+		perspective:      protocol.PerspectiveServer,
+		version:          version,
+		logger:           logger,
+		serverHs:         hs,
+		ourParams:        tp,
+		events:           make([]Event, 0, 8),
+		partialHandshake: make(map[protocol.EncryptionLevel][]byte),
 	}
 	if err := g.initInitialKeys(hs.Secrets()); err != nil {
 		return nil, err
@@ -337,10 +365,16 @@ func savedParamsAdmit0RTT(ours *wire.TransportParameters, saved []byte, logger u
 	return true
 }
 
-// HandleMessage feeds reassembled CRYPTO-stream bytes to the tls13gm handshaker.
-// The data may carry several concatenated handshake messages; each is split out
-// and dispatched by (perspective, encryption level, message type). Handshake
-// progress produces Events consumed later by the connection layer.
+// HandleMessage feeds CRYPTO-stream bytes to the tls13gm handshaker, split
+// into handshake messages and dispatched by (perspective, encryption level,
+// message type). The data is whatever the CRYPTO stream has contiguous at its
+// read offset: it may carry several concatenated messages, and the first or
+// the last of them may be cut short. RFC 9001 §4.1 leaves it to the TLS
+// implementation to buffer until a message is complete, so whole messages are
+// consumed here and what is left over is kept per encryption level in
+// partialHandshake, to be picked up by the next call at that level. The
+// caller's slice is not retained. Handshake progress produces Events consumed
+// later by the connection layer.
 //
 // GMOnClientSessionTicket 回调必须在 stateMutex 之外执行（第四轮审计 #4）：
 // 此前在锁内调用，回调一旦触碰 ConnectionState/ClientSessionTicket 等加锁
@@ -349,14 +383,30 @@ func savedParamsAdmit0RTT(ours *wire.TransportParameters, saved []byte, logger u
 // 上，阻塞回调会延迟该连接，但不会死锁。
 func (g *GMCryptoSetup) HandleMessage(data []byte, encLevel protocol.EncryptionLevel) error {
 	g.stateMutex.Lock()
-	for len(data) > 0 {
-		msgType, _, n, err := tls13gm.ReadHandshakeMessage(data)
+	buf := data
+	if partial := g.partialHandshake[encLevel]; len(partial) > 0 {
+		// Continues the message the earlier calls at this level left unfinished.
+		buf = append(partial, data...)
+	}
+	// Nothing is kept for this level from here on unless the loop below stores
+	// a new leftover: on every error path the connection is torn down, and the
+	// bytes held for it are released.
+	delete(g.partialHandshake, encLevel)
+	for len(buf) > 0 {
+		msgType, _, n, err := tls13gm.ReadHandshakeMessage(buf)
 		if err != nil {
+			if errors.Is(err, tls13gm.ErrIncompleteHandshakeMessage) {
+				// Copy: the leftover has to outlive the call, and nothing
+				// promises the caller's slice does. A length above the limit
+				// never gets here.
+				g.partialHandshake[encLevel] = append([]byte(nil), buf...)
+				break
+			}
 			g.stateMutex.Unlock()
 			return fmt.Errorf("handshake: GM parse message at %s: %w", encLevel, err)
 		}
-		msg := append([]byte(nil), data[:n]...) // copy: tls13gm may retain slices
-		data = data[n:]
+		msg := append([]byte(nil), buf[:n]...) // copy: tls13gm may retain slices
+		buf = buf[n:]
 		if err := g.handleOneMessage(msgType, msg, encLevel); err != nil {
 			g.stateMutex.Unlock()
 			return err
@@ -784,15 +834,20 @@ func (g *GMCryptoSetup) discard0RTTCodecs() {
 func (g *GMCryptoSetup) DiscardInitialKeys() {
 	g.initialDropped = true
 	g.initialSealer, g.initialOpener = nil, nil
+	// No CRYPTO data can arrive at this level any more, so a message left
+	// half received here can never be finished.
+	delete(g.partialHandshake, protocol.EncryptionInitial)
 }
 
 func (g *GMCryptoSetup) SetHandshakeConfirmed() {
 	// Once the handshake is confirmed, the Handshake encryption level is dropped
 	// (quic-go calls dropEncryptionLevel(Handshake), which removes the packet-
 	// number space). Drop the handshake sealer/opener in lockstep so
-	// GetHandshakeSealer returns ErrKeysDropped and packers skip the level.
+	// GetHandshakeSealer returns ErrKeysDropped and packers skip the level, and
+	// the level's reassembly buffer with them.
 	g.handshakeDropped = true
 	g.handshakeSealer, g.handshakeOpener = nil, nil
+	delete(g.partialHandshake, protocol.EncryptionHandshake)
 	// Enable 1-RTT key updates (RFC 9001 §6): the first update is allowed once
 	// the handshake is confirmed.
 	if g.oneRTTAEAD != nil {
@@ -918,7 +973,8 @@ func (g *GMCryptoSetup) ClientSessionTicket() (identity, psk []byte, ticketAgeAd
 // Close is invoked by quic-go when the connection is torn down. We use it to
 // zero the handshaker's long-lived key-derivation intermediates (handshake /
 // master / resumption-master secrets, traffic secrets, resumption PSK) so they
-// do not linger on the heap. Best-effort, mirroring crypto/tls.
+// do not linger on the heap, and to release any half-received handshake
+// message. Best-effort, mirroring crypto/tls.
 func (g *GMCryptoSetup) Close() error {
 	if g.clientHs != nil {
 		g.clientHs.Zero()
@@ -939,6 +995,7 @@ func (g *GMCryptoSetup) Close() error {
 	tls13gm.ZeroBytes(g.clientSessionPSK)
 	g.clientSessionPSK, g.clientSessionIdentity = nil, nil
 	g.discard0RTTCodecs()
+	clear(g.partialHandshake)
 	g.stateMutex.Unlock()
 	return nil
 }

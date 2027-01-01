@@ -2,6 +2,7 @@ package tls13gm
 
 import (
 	"bytes"
+	"errors"
 	"testing"
 
 	"github.com/iuboy/pollux-go/sm3"
@@ -135,8 +136,15 @@ func TestReadHandshakeMessage_Truncated(t *testing.T) {
 		{HandshakeTypeFinished, 0x00, 0x00, 0x01},
 	}
 	for i, b := range cases {
-		if _, _, _, err := ReadHandshakeMessage(b); err == nil {
+		_, _, _, err := ReadHandshakeMessage(b)
+		if err == nil {
 			t.Errorf("case %d: expected error for truncated header", i)
+			continue
+		}
+		// A message that has merely not arrived in full is not a violation. A
+		// transport that reassembles messages tells it apart by this sentinel.
+		if !errors.Is(err, ErrIncompleteHandshakeMessage) {
+			t.Errorf("case %d: error = %v, want ErrIncompleteHandshakeMessage", i, err)
 		}
 	}
 }

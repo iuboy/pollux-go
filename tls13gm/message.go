@@ -1,6 +1,9 @@
 package tls13gm
 
-import "fmt"
+import (
+	"errors"
+	"fmt"
+)
 
 // handshakeMessage is implemented by every TLS 1.3 handshake message type
 // (ClientHello, ServerHello, ...). marshalBody serializes the message body
@@ -19,7 +22,9 @@ const maxHandshakeMessageLen = 1<<24 - 1
 // Per-type limits on what a peer may send, the same as crypto/tls. The
 // 3-byte length admits 16 MiB and the transport buffers the whole message
 // before it is parsed, so the limit is what keeps a peer from making the
-// reader allocate that much, per connection, before anything rejects it.
+// reader allocate that much, per connection, before anything rejects it. It
+// is enforced on the declared length as soon as the 4-byte header is in, so
+// the transport never buffers the body of a message that exceeds it.
 const (
 	// maxHandshakeBody limits every handshake message but Certificate.
 	maxHandshakeBody = 1 << 16 // 64 KiB
@@ -62,10 +67,22 @@ func marshalHandshakeMessage(m handshakeMessage) ([]byte, error) {
 	return out, nil
 }
 
+// ErrIncompleteHandshakeMessage reports that b holds only the beginning of a
+// handshake message: less than its 4-byte header, or a header whose declared
+// body has not arrived in full. It is not a protocol violation. A transport
+// that receives it from [ReadHandshakeMessage] keeps the bytes it was given and
+// calls again once more arrive.
+//
+// A declared body length above the per-type limit is never reported this way:
+// that check comes first, so a transport can tell "wait for the rest" apart
+// from "this message can never be valid" while holding no more than 4 bytes.
+var ErrIncompleteHandshakeMessage = errors.New("tls13gm: incomplete handshake message")
+
 // ReadHandshakeMessage parses the handshake header from b and returns the type,
 // the body, and the total number of bytes consumed (header + body). It rejects
-// a declared body length above the per-type limit (see maxHandshakeBodyLen) and
-// verifies the declared body length fits within b.
+// a declared body length above the per-type limit (see maxHandshakeBodyLen)
+// before it looks at how much of the body is present, and reports a header or
+// a body that has not arrived in full as [ErrIncompleteHandshakeMessage].
 //
 // IMPORTANT: the returned body slice is a SUBSLICE of the input b — it shares
 // b's backing array. If the caller subsequently reuses or mutates b (e.g.
@@ -75,7 +92,7 @@ func marshalHandshakeMessage(m handshakeMessage) ([]byte, error) {
 // the next use of b MUST copy it first (append([]byte(nil), body...)).
 func ReadHandshakeMessage(b []byte) (msgType uint8, body []byte, n int, err error) {
 	if len(b) < 4 {
-		return 0, nil, 0, fmt.Errorf("tls13gm: truncated handshake header (have %d bytes)", len(b))
+		return 0, nil, 0, fmt.Errorf("%w: truncated handshake header (have %d bytes)", ErrIncompleteHandshakeMessage, len(b))
 	}
 	msgType = b[0]
 	bodyLen := int(b[1])<<16 | int(b[2])<<8 | int(b[3])
@@ -83,7 +100,7 @@ func ReadHandshakeMessage(b []byte) (msgType uint8, body []byte, n int, err erro
 		return 0, nil, 0, fmt.Errorf("tls13gm: handshake type %d body length %d exceeds the %d-byte limit", msgType, bodyLen, max)
 	}
 	if len(b) < 4+bodyLen {
-		return 0, nil, 0, fmt.Errorf("tls13gm: truncated handshake type %d body (declared %d, have %d)", msgType, bodyLen, len(b)-4)
+		return 0, nil, 0, fmt.Errorf("%w: truncated handshake type %d body (declared %d, have %d)", ErrIncompleteHandshakeMessage, msgType, bodyLen, len(b)-4)
 	}
 	body = b[4 : 4+bodyLen]
 	return msgType, body, 4 + bodyLen, nil

@@ -9,16 +9,29 @@ package handshake
 // BEFORE authenticating the packet, so a single corrupted packet with a
 // flipped phase bit deterministically tore down the connection. These tests
 // pin the upstream-equivalent behavior.
+//
+// The header-protection tests at the end of the file (2026-12 review) close a
+// gap those tests could not see: each of them hands Open the key phase directly
+// and never protects a header. EncryptHeader/DecryptHeader masked with the key
+// derived from the *rolling* traffic secret, so after a key update the
+// initiating endpoint masked headers with a key its peer did not hold yet. The
+// peer could neither read the key phase bit to recognise the update nor parse
+// the packet number, and both directions stayed undecryptable until the idle
+// timeout. RFC 9001 §5.4: the header protection key does not change after a
+// key update.
 
 import (
 	"bytes"
 	"errors"
+	"fmt"
+	"slices"
 	"testing"
 
 	"github.com/iuboy/pollux-go/tls13gm"
 	"github.com/quic-go/quic-go/internal/monotime"
 	"github.com/quic-go/quic-go/internal/protocol"
 	"github.com/quic-go/quic-go/internal/qerr"
+	"github.com/quic-go/quic-go/internal/wire"
 )
 
 // openPacket adapts the ShortHeaderOpener.Open signature (monotime first
@@ -306,5 +319,168 @@ func TestGMUpdatable_TrialOpenAfterOwnUpdateUsesFreshPrebuilt(t *testing.T) {
 	}
 	if receiver.keyPhase != protocol.KeyPhaseZero {
 		t.Fatalf("phase must toggle back to KeyPhaseZero after the second update, now %v", receiver.keyPhase)
+	}
+}
+
+// --- header protection across key updates (2026-12 review) ---
+
+// gmHPConnID is the destination connection ID of the packets the two helpers
+// below build.
+var gmHPConnID = protocol.ParseConnectionID([]byte{0xde, 0xad, 0xbe, 0xef, 0x01, 0x02, 0x03, 0x04})
+
+// sealGMShortHeader protects payload as a 1-RTT short header packet the way
+// packet_packer.encryptPacket does: the key phase comes from KeyPhase — the
+// call at which an endpoint that reached the update threshold rolls its keys —
+// the header is the AEAD's associated data, and header protection is applied
+// last, sampled 4 bytes past the packet number (RFC 9001 §5.4.2).
+func sealGMShortHeader(t *testing.T, s *gmUpdatableAEAD, pn protocol.PacketNumber, payload []byte) []byte {
+	t.Helper()
+	const pnLen = protocol.PacketNumberLen4
+	hdrLen := int(wire.ShortHeaderLen(gmHPConnID, pnLen))
+	raw, err := wire.AppendShortHeader(make([]byte, 0, hdrLen+len(payload)+s.Overhead()), gmHPConnID, pn, pnLen, s.KeyPhase())
+	if err != nil {
+		t.Fatalf("AppendShortHeader: %v", err)
+	}
+	raw = append(raw, payload...)
+	_ = s.Seal(raw[hdrLen:hdrLen], raw[hdrLen:], pn, raw[:hdrLen])
+	raw = raw[:len(raw)+s.Overhead()]
+	pnOffset := hdrLen - int(pnLen)
+	s.EncryptHeader(raw[pnOffset+4:pnOffset+4+16], &raw[0], raw[pnOffset:hdrLen])
+	return raw
+}
+
+// openGMShortHeader is the receive-side counterpart, mirroring
+// packetUnpacker.unpackShortHeaderPacket: header protection is removed first —
+// the only point at which the key phase bit and the packet number become
+// readable — then the packet number is decoded (since upstream v0.67.0 the
+// unpacker owns decoding against its largest-seen baseline; the sealer here
+// always uses 4-byte packet numbers, for which decoding is the identity), and
+// the payload is opened afterwards. It reports the key phase and the packet
+// number the receiver read off the wire.
+func openGMShortHeader(o *gmUpdatableAEAD, data []byte) ([]byte, protocol.KeyPhaseBit, protocol.PacketNumber, error) {
+	hdrLen := 1 + gmHPConnID.Len()
+	if len(data) < hdrLen+4+16 {
+		return nil, 0, 0, fmt.Errorf("packet too small: %d bytes", len(data))
+	}
+	origPNBytes := append([]byte(nil), data[hdrLen:hdrLen+4]...)
+	o.DecryptHeader(data[hdrLen+4:hdrLen+4+16], &data[0], data[hdrLen:hdrLen+4])
+	l, wirePN, pnLen, kp, err := wire.ParseShortHeader(data, gmHPConnID.Len())
+	if err != nil {
+		return nil, 0, 0, err
+	}
+	if pnLen != protocol.PacketNumberLen4 {
+		copy(data[hdrLen+int(pnLen):hdrLen+4], origPNBytes[int(pnLen):])
+	}
+	pn := protocol.DecodePacketNumber(pnLen, protocol.InvalidPacketNumber, wirePN)
+	payload, err := o.Open(data[l:l], data[l:], monotime.Now(), pn, kp, data[:l])
+	return payload, kp, pn, err
+}
+
+// TestGMUpdatable_HeaderProtectionKeySurvivesKeyUpdate pins RFC 9001 §5.4: the
+// header protection key is fixed for the connection, only the packet protection
+// keys roll. The mask a side applies to a fixed (sample, first byte, packet
+// number) must therefore come out identical before and after any number of key
+// updates, in both directions.
+func TestGMUpdatable_HeaderProtectionKeySurvivesKeyUpdate(t *testing.T) {
+	receiver, sender := newGMUpdatablePair(t)
+
+	type hdrMask struct {
+		first byte
+		pn    [4]byte
+	}
+	var samples [][]byte
+	for i := range 8 {
+		samples = append(samples, bytes.Repeat([]byte{byte(0xa0 + i)}, 16))
+	}
+	mask := func(hp func(sample []byte, firstByte *byte, pnBytes []byte)) []hdrMask {
+		out := make([]hdrMask, len(samples))
+		for i, sample := range samples {
+			first, pn := byte(0x43), []byte{0x11, 0x22, 0x33, 0x44}
+			hp(sample, &first, pn)
+			out[i] = hdrMask{first, [4]byte(pn)}
+		}
+		return out
+	}
+	wantSend, wantRcv := mask(sender.EncryptHeader), mask(receiver.DecryptHeader)
+
+	for round := 1; round <= 3; round++ {
+		prevSend, prevRcv := sender.sendKM, receiver.rcvKM
+		if err := sender.rollKeys(); err != nil {
+			t.Fatalf("sender rollKeys: %v", err)
+		}
+		if err := receiver.rollKeys(); err != nil {
+			t.Fatalf("receiver rollKeys: %v", err)
+		}
+		if sender.sendKM == prevSend || receiver.rcvKM == prevRcv {
+			t.Fatalf("round %d: the packet protection keys must roll", round)
+		}
+		if got := mask(sender.EncryptHeader); !slices.Equal(got, wantSend) {
+			t.Fatalf("round %d: the sender's header protection mask changed with the key update (RFC 9001 §5.4)\n got %+v\nwant %+v", round, got, wantSend)
+		}
+		if got := mask(receiver.DecryptHeader); !slices.Equal(got, wantRcv) {
+			t.Fatalf("round %d: the receiver's header protection mask changed with the key update (RFC 9001 §5.4)\n got %+v\nwant %+v", round, got, wantRcv)
+		}
+	}
+}
+
+// TestGMUpdatable_PeerUpdateSeenThroughHeaderProtection replays the failure
+// seen in the field. One endpoint initiates a key update while its peer is
+// still on the old phase — the normal case, the two reach the update threshold
+// at different packet counts. Every packet the initiator sends next carries the
+// new phase bit, and the peer has to unprotect that header with keys it already
+// holds, read the phase, and follow. Both endpoints take a turn at initiating,
+// across four consecutive updates.
+func TestGMUpdatable_PeerUpdateSeenThroughHeaderProtection(t *testing.T) {
+	receiver, sender := newGMUpdatablePair(t)
+	const packets = 16
+	payload := bytes.Repeat([]byte("post-update payload"), 3)
+
+	// Each endpoint sends under its own increasing packet numbers.
+	nextPN := map[*gmUpdatableAEAD]protocol.PacketNumber{sender: 1000, receiver: 5000}
+	role := func(u *gmUpdatableAEAD) string {
+		if u == sender {
+			return "sender"
+		}
+		return "receiver"
+	}
+
+	// exchange has one side send packets in its current phase and the other
+	// read them back, the way a packet travels on the wire.
+	exchange := func(t *testing.T, from, to *gmUpdatableAEAD, what string) {
+		t.Helper()
+		for range packets {
+			pn := nextPN[from] + 1
+			nextPN[from] = pn
+			pkt := sealGMShortHeader(t, from, pn, payload)
+			got, kp, gotPN, err := openGMShortHeader(to, pkt)
+			if err != nil {
+				t.Fatalf("%s: %s cannot read packet %d sent in key phase %v: %v", what, role(to), pn, from.keyPhase, err)
+			}
+			if kp != from.keyPhase || gotPN != pn {
+				t.Fatalf("%s: %s read key phase %v and packet number %d, want %v and %d", what, role(to), kp, gotPN, from.keyPhase, pn)
+			}
+			if !bytes.Equal(got, payload) {
+				t.Fatalf("%s: payload mismatch for packet %d", what, pn)
+			}
+		}
+	}
+
+	// Traffic in phase 0 before any update, both ways.
+	exchange(t, sender, receiver, "phase 0")
+	exchange(t, receiver, sender, "phase 0")
+
+	initiator, follower := sender, receiver
+	for round := 1; round <= 4; round++ {
+		// The initiator rolls; the follower has not.
+		if err := initiator.rollKeys(); err != nil {
+			t.Fatalf("round %d: initiator rollKeys: %v", round, err)
+		}
+		exchange(t, initiator, follower, fmt.Sprintf("update %d, first packets after %s rolled", round, role(initiator)))
+		if follower.keyPhase != initiator.keyPhase {
+			t.Fatalf("update %d: %s is still on key phase %v after reading %s's phase-%v packets", round, role(follower), follower.keyPhase, role(initiator), initiator.keyPhase)
+		}
+		// The follower's reply is protected in the new phase as well.
+		exchange(t, follower, initiator, fmt.Sprintf("update %d, %s's reply", round, role(follower)))
+		initiator, follower = follower, initiator
 	}
 }

@@ -44,8 +44,17 @@ func gmTestServerCert(t *testing.T) (*x509.Certificate, *sm2.PrivateKey) {
 	return cert, priv
 }
 
-// drainGMEvents pops every queued event from a GMCryptoSetup.
-func drainGMEvents(g *GMCryptoSetup) []Event {
+// gmHandshakeEndpoint is the part of *GMCryptoSetup the handshake-driving
+// helpers below use. A test can wrap the endpoints to change how handshake
+// data is delivered (see gm_fragment_test.go).
+type gmHandshakeEndpoint interface {
+	StartHandshake(context.Context) error
+	HandleMessage([]byte, protocol.EncryptionLevel) error
+	NextEvent() Event
+}
+
+// drainGMEvents pops every queued event from a handshake endpoint.
+func drainGMEvents(g gmHandshakeEndpoint) []Event {
 	var out []Event
 	for {
 		ev := g.NextEvent()
@@ -236,6 +245,13 @@ func gmHandshakePair(t *testing.T, cb func(identity, psk []byte, ticketAgeAdd ui
 // 开始之前执行的 prepare（可为 nil）。
 func gmHandshakePairPrepared(t *testing.T, cb func(identity, psk []byte, ticketAgeAdd uint32, serverParams []byte), prepare func(client, server *GMCryptoSetup)) (client, server *GMCryptoSetup) {
 	t.Helper()
+	return gmHandshakePairWrapped(t, cb, prepare, func(g *GMCryptoSetup) gmHandshakeEndpoint { return g })
+}
+
+// gmHandshakePairWrapped 是 gmHandshakePairPrepared，外加把两端各包一层 wrap：
+// 握手数据经包装后的端点投递，事件也从它读取。返回的是未包装的 *GMCryptoSetup。
+func gmHandshakePairWrapped(t *testing.T, cb func(identity, psk []byte, ticketAgeAdd uint32, serverParams []byte), prepare func(client, server *GMCryptoSetup), wrap func(*GMCryptoSetup) gmHandshakeEndpoint) (client, server *GMCryptoSetup) {
+	t.Helper()
 	cert, serverKey := gmTestServerCert(t)
 	connID := protocol.ParseConnectionID([]byte{0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x09})
 	clientTP := &wire.TransportParameters{MaxIdleTimeout: 10 * time.Second, ActiveConnectionIDLimit: 2}
@@ -260,12 +276,13 @@ func gmHandshakePairPrepared(t *testing.T, cb func(identity, psk []byte, ticketA
 	if prepare != nil {
 		prepare(client, server)
 	}
+	c, s := wrap(client), wrap(server)
 
-	if err := client.StartHandshake(context.Background()); err != nil {
+	if err := c.StartHandshake(context.Background()); err != nil {
 		t.Fatalf("client StartHandshake: %v", err)
 	}
 	var clientHello []byte
-	for _, ev := range drainGMEvents(client) {
+	for _, ev := range drainGMEvents(c) {
 		if ev.Kind == EventWriteInitialData {
 			clientHello = ev.Data
 		}
@@ -273,11 +290,11 @@ func gmHandshakePairPrepared(t *testing.T, cb func(identity, psk []byte, ticketA
 	if clientHello == nil {
 		t.Fatal("client emitted no ClientHello")
 	}
-	if err := server.HandleMessage(clientHello, protocol.EncryptionInitial); err != nil {
+	if err := s.HandleMessage(clientHello, protocol.EncryptionInitial); err != nil {
 		t.Fatalf("server HandleMessage(ClientHello): %v", err)
 	}
 	var serverHello, serverFlight []byte
-	for _, ev := range drainGMEvents(server) {
+	for _, ev := range drainGMEvents(s) {
 		switch ev.Kind {
 		case EventWriteInitialData:
 			serverHello = ev.Data
@@ -285,20 +302,20 @@ func gmHandshakePairPrepared(t *testing.T, cb func(identity, psk []byte, ticketA
 			serverFlight = ev.Data
 		}
 	}
-	if err := client.HandleMessage(serverHello, protocol.EncryptionInitial); err != nil {
+	if err := c.HandleMessage(serverHello, protocol.EncryptionInitial); err != nil {
 		t.Fatalf("client HandleMessage(ServerHello): %v", err)
 	}
-	drainGMEvents(client)
-	if err := client.HandleMessage(serverFlight, protocol.EncryptionHandshake); err != nil {
+	drainGMEvents(c)
+	if err := c.HandleMessage(serverFlight, protocol.EncryptionHandshake); err != nil {
 		t.Fatalf("client HandleMessage(server flight): %v", err)
 	}
 	var clientFinished []byte
-	for _, ev := range drainGMEvents(client) {
+	for _, ev := range drainGMEvents(c) {
 		if ev.Kind == EventWriteHandshakeData {
 			clientFinished = ev.Data
 		}
 	}
-	if err := server.HandleMessage(clientFinished, protocol.EncryptionHandshake); err != nil {
+	if err := s.HandleMessage(clientFinished, protocol.EncryptionHandshake); err != nil {
 		t.Fatalf("server HandleMessage(client Finished): %v", err)
 	}
 	return client, server

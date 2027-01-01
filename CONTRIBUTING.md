@@ -140,11 +140,10 @@ v0.1.0–v0.5.2 / v0.61.0–v0.64.0 标签已移除，CHANGELOG 保留历史条�
   下游自行 checkout 的步骤）；fork 并入主模块的方案已评估并放弃（升级上游代价过高）。
 - **TLCP**：与 Tongsuo/BabaSSL 的 NTLS 互通已验证（握手 + 应用数据回显，双向 × 4 国密套件，
   2026-11-27，见互通矩阵）；整体仍为实验状态，未经过第三方安全审计。
-- **Go 指令升到 1.27**：前置条件（golangci-lint 升到 v2.15.0）已完成，go 指令
-  本身未动。
-- **gmsm 的 CBC-MAC 多段 `Write` 缺陷**（v0.45.4 实测仍在：任何分段的结果都与一次性计算不同）：
-  `sm4.CMAC` 因此整段缓冲后再算。升级 gmsm 后跑 `go test ./sm4 -run CMAC` 确认；修好了就可以
-  换回真正的流式实现。
+- **gmsm 的 CBC-MAC 多段 `Write` 缺陷**（v0.45.7 实测仍在，2027-01-01：任何分段的结果都与一次性
+  计算不同）：`sm4.CMAC` 因此整段缓冲后再算。确认方式：直接探测 gmsm `cbcmac.NewCMAC` 多段
+  `Write` 与一次性的结果是否一致（`go test ./sm4 -run CMAC` 只覆盖本仓库的缓冲包装，测不出
+  上游缺陷）；修好了就可以换回真正的流式实现。
 
 ## 代码门禁
 
@@ -220,9 +219,9 @@ make fmt-check && make vet && make gosec && make test
 
 ### 环境要求
 
-- **Go 1.26.11**：`go.mod` 的 `go` 指令是下限，也是 CI 实际使用的版本
+- **Go 1.27.5**：`go.mod` 的 `go` 指令是下限，也是 CI 实际使用的版本
   （`go-version-file`）。本机装了更新的 Go 也能直接构建；要复现 CI 的结论
-  （尤其是 govulncheck 和 golangci-lint），用 `GOTOOLCHAIN=go1.26.11 go ...`。
+  （尤其是 govulncheck 和 golangci-lint），用 `GOTOOLCHAIN=go1.27.5 go ...`。
 - 可选：[Tongsuo](https://github.com/Tongsuo-Project/Tongsuo) 二进制
   （用于 RFC 8998 互通测试，默认路径 `/opt/local/tongsuo`）
 

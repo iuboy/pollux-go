@@ -23,6 +23,29 @@ v0.61.0–v0.64.0（quic-go 跟随）标签已从仓库（本地与 GitHub）移
 - 目标版本号已被占用（打标/推送时发现重复）即视为冲突：rev 向后延续至下一
   个未占用值（`v0.1.2-x` → `v0.1.2-x+1` …），已发布版本号永不重用或覆盖。
 
+## [0.1.2-6] - 2027-01-01
+
+### Changed — quic-go fork 同步上游 v0.67.0
+
+- 依赖与工具链升级随之（go 指令 1.27.5）；mbta/2（RFC 8998 GM-QUIC）传输
+  面跟随 fork 子树更新。
+
+### Fixed
+
+- **TLCP 握手 deadline 到点归一 context error**：dialCtx 与 socket 超时同点
+  就绪时 select 随机选边，此前可能向调用方返回裸 `net i/o timeout` 而非
+  `context.DeadlineExceeded`——违反 DialTLSContext 注释自证的契约（CI
+  TestNewTLCPTransport_DeadlineNotOverridden 暴露；resCh 分支在 dialCtx 已
+  到期时归一，正常路径零行为变化）。
+- test：入库 TLCP 证书在任何全新 clone 恒为 git 的 0644（git 仅记录可执行
+  位），被 `keyfile.OwnerOnly` fail-closed 拒载——测试改经
+  `LoadTLCPCertificatesFromPEM` 读字节（文件式 loader 文档认可的用法），
+  生产面权限检查语义不变。
+
+> 本版同时首次打标携带 [0.1.2-4] 与 [0.1.2-5] 两个仅有定版节、从未打标的
+> 版本之全部内容（见其小节）。发版流程改造（dev 检查线、标签定版门禁、
+> main 仅快进）见 docs/CONTRIBUTING.md。
+
 ## [0.1.2-5] - 2026-11-19
 
 ### Breaking — 2026-11 全面评审整改

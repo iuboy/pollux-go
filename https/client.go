@@ -99,6 +99,16 @@ func NewTLCPTransport(config *tlcp.Config) (*http.Transport, error) {
 			}()
 			select {
 			case r := <-resCh:
+				// deadline 到点时本分支与 dialCtx.Done() 同时就绪，select
+				// 随机选边：此刻 tlcp.DialContext 可能带回裸 net i/o timeout
+				// （其内部把 dialCtx 的 deadline 换算成 SetReadDeadline，
+				// socket 超时先于 ctx 错误浮现）。dialCtx 已到期即按上方
+				// 注释的契约归一为 context error，消除选边随机性。
+				if r.err != nil {
+					if derr := dialCtx.Err(); derr != nil {
+						return nil, derr
+					}
+				}
 				return r.conn, r.err
 			case <-dialCtx.Done():
 				go func() {

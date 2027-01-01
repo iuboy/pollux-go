@@ -65,49 +65,42 @@ scope 用包名或模块名（如 `smx509`、`tls13gm`、`quicgm`、`tlcp`）。
 
 ### 合并到 main（按批次）
 
-当 dev 上攒了一批有意义的变更（如一个功能集、一批安全修复、一次发版准备），
-通过 PR squash-merge 合并到 main：
+main 是发布快照线，只从 dev 快进（`--ff-only`），无独立开发、不经 PR：
 
 ```bash
-# 1. 确保 dev 已推送到 origin
-git push origin dev
-
-# 2. 创建 PR
-gh pr create --base main --head dev \
-  --title "fix(security): 本批安全修复摘要" \
-  --body "变更清单..."
-
-# 3. 等待 CI 通过（Build & Test + Lint & Security 两个 job）
-gh pr checks <PR编号> --watch
-#    PR 的 CI 另有一个只报告不阻断的 "API diff (report only)" job：它把本次 PR
-#    相对基线的导出 API 变化贴在 job 摘要里。破坏性变更按策略是允许的，但必须
-#    逐条写进 CHANGELOG——那份摘要就是清单的来源。
-
-# 4. squash merge
-gh pr merge <PR编号> --squash
+# 确保 dev 已推送且 CI 全绿后：
+git checkout main
+git merge --ff-only dev
+git push origin main
 ```
 
-GitHub 会自动把 dev 相对 main 的增量压缩成 **1 个提交**，标题用 PR 标题，
-正文用 PR 描述。main 保持线性。
+merge 若被拒绝（非 fast-forward），说明 main 出现了 dev 之外的提交——分支
+保护与流程刻意禁止这种状态，应排查该提交而非强行合并。dev push 的 CI 中有
+一个只报告不阻断的 "API diff (report only)" job：它把 dev 相对 main 的导出
+API 变化贴在 job 摘要里。破坏性变更按策略是允许的，但必须逐条写进
+CHANGELOG——那份摘要就是清单的来源。
 
 ### 发版（打 tag）
 
-main 稳定后打 tag 触发自动 release：
+dev CI 全绿后，在 dev 的定版 commit 上打标签触发 release（release job 已并入
+ci.yml，`needs` 保证标签 CI 重跑全部检查后才出 Release）：
 
 ```bash
-git checkout main
-git pull
+# 1. CHANGELOG 定版：把「Unreleased」节标题改为 `## [0.1.x-<rev>] - 日期`
+#    （patch 递增、rev 复位 0；同 patch 热修递增 rev），提交并推送 dev，
+#    等 dev push 的 CI 全绿
+# 2. 在该定版 commit 上打标签
 git tag -a v0.1.X-<rev> -m "v0.1.X-<rev>: 简要说明"
 git push origin v0.1.X-<rev>
+# 3. 标签 CI 中 release job 先校验 CHANGELOG 定版节与标签一致（未定版
+#    打标签直接失败），全绿后出 Release；随后 main --ff-only 快进到该
+#    commit（见上节）
 ```
-
-push tag 会触发 `release.yml` workflow（`v*` 通配，`v0.1.0-0` 格式匹配），
-GitHub 自动用 `--generate-notes` 从合并的 PR 创建 Release。
 
 只推送这一个 tag（如上），不要 `git push --tags`：workflow 匹配所有 `v*`，
 而上游 quic-go 的 tag（如 `v0.66.0`）一旦被 `git fetch` 带进本仓库，就会随
-`--tags` 一起推上去并触发一次 bogus release。预防措施见
-`quic-go/PATCHES.md` 的「Upgrade procedure」。
+`--tags` 一起推上去——release job 的定版校验会拦下它（不出 bogus release），
+但仍是一趟无效 CI。预防措施见 `quic-go/PATCHES.md` 的「Upgrade procedure」。
 
 ### 版本与破坏性策略
 
@@ -119,8 +112,12 @@ v0.1.0–v0.5.2 / v0.61.0–v0.64.0 标签已移除，CHANGELOG 保留历史条�
 - **默认进行破坏性变更，无兼容要求**：除非维护者明确要求保持兼容，API
   破坏性调整不做兼容别名、不做迁移期、不升 minor——调用方随版本更新
   同步修正。
-- 发版流程：CHANGELOG 定版（patch 递增、rev 复位 0；同 patch 热修递增
-  rev）→ 打 `v0.1.x-<rev>` 标签推送 → release.yml 出 Release。
+- 分支与发版流程（2027-01-01 起）：日常开发只在 `dev` 提交推送（push 即全量
+  CI 检查线）→ CI 全绿后 CHANGELOG 定版（定版节标题 `## [0.1.x-<rev>] - 日
+  期`，与标签强校验）→ 在 dev 定版 commit 打 `v0.1.x-<rev>` 标签 → 标签 CI
+  出 Release → `git merge --ff-only dev` 进 `main`（发布快照线，仅快进、无
+  独立开发）；`dev` 完整保留，永不删除/重置。热修走同一流程（rev 递增），
+  不设独立 hotfix 分支。
 - 目标版本号已被占用即视为重复：rev 向后延续至下一个未占用值
   （`v0.1.2-x` → `v0.1.2-x+1` …），已发布版本号永不重用或覆盖。
 - **下游必须显式固定版本**：`v0.1.<patch>-<rev>` 是 SemVer 预发布版本，且排在
